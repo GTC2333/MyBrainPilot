@@ -1,11 +1,12 @@
 import { describe, it, expect } from "vitest";
-import { mkdtemp, mkdir, writeFile, readFile, readdir } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, startServer } from "../server.js";
 import { SessionManager } from "../session-manager.js";
 import { PERSISTENT_LAYOUT_MARKER } from "../persistent-layout.js";
 import { mockAgentFactory } from "../agent-factory.js";
+import { WorkspaceCheckpointStore } from "../workspace-checkpoints.js";
 
 /**
  * HTTP surface smoke test. Drives every non-SSE RUNTIME_ROUTE via app.request
@@ -37,6 +38,182 @@ describe("HTTP server (RUNTIME_ROUTES)", () => {
     // Opt-in budget unset by default → null (single-user / no throttle).
     expect(body.memLimitBytes).toBeNull();
     expect(body.memRatio).toBeNull();
+  });
+
+  it("serves checkpoint diff/preview and restores through the trace API", async () => {
+    const dataRoot = await mkdtemp(join(tmpdir(), "bp-checkpoint-api-"));
+    const manager = new SessionManager({ dataRoot, persist: true, agentFactory: mockAgentFactory });
+    await manager.createSession({ id: "checkpoint-api" });
+    const workspace = join(dataRoot, "workspaces", "checkpoint-api");
+    const store = new WorkspaceCheckpointStore("checkpoint-api", workspace, join(dataRoot, ".bp", "checkpoint-api"));
+    await writeFile(join(workspace, "value.txt"), "old\n", "utf8");
+    const checkpoint = await store.capture("principal");
+    await writeFile(join(workspace, "value.txt"), "new\n", "utf8");
+
+    const a = createServer({ manager }).app;
+    const diff = await a.request(`/sessions/checkpoint-api/trace/checkpoints/${checkpoint.id}/diff?path=value.txt`);
+    expect(diff.status).toBe(200);
+    expect((await diff.json()) as { diff: string }).toMatchObject({ diff: expect.stringContaining("+old") });
+
+    const preview = await a.request(`/sessions/checkpoint-api/trace/checkpoints/${checkpoint.id}/restore-preview`);
+    expect(preview.status).toBe(200);
+    const previewBody = (await preview.json()) as { stateToken: string; files: Array<{ path: string }> };
+    expect(previewBody.files.some((item) => item.path === "value.txt")).toBe(true);
+
+    const restored = await a.request(`/sessions/checkpoint-api/trace/checkpoints/${checkpoint.id}/restore`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ stateToken: previewBody.stateToken }),
+    });
+    expect(restored.status).toBe(200);
+    expect(await readFile(join(workspace, "value.txt"), "utf8")).toBe("old\n");
+    expect(manager.getTraceChanges("checkpoint-api")?.at(-1)?.action).toBe("workspace_restore");
+    const changes = await a.request("/sessions/checkpoint-api/trace/changes?limit=10");
+    expect(changes.status).toBe(200);
+    expect(await changes.json()).toEqual({
+      changes: expect.arrayContaining([
+        expect.objectContaining({ action: "workspace_restore", actor: { type: "user" } }),
+      ]),
+    });
+    await rm(dataRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 10 });
+  });
+
+  it("accepts a V2 dependency decision through the runtime HTTP surface", async () => {
+    const dataRoot = await mkdtemp(join(tmpdir(), "bp-trace-decision-api-"));
+    const stateDir = join(dataRoot, ".bp", "decision-api");
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(join(stateDir, "trace.json"), JSON.stringify({
+      schemaVersion: "2.0",
+      revision: 2,
+      meta: { sessionId: "decision-api" },
+      nodes: [
+        { id: "a", title: "A", type: "task", status: "completed", toolCalls: [], artifactIds: [], episodeTags: [] },
+        { id: "b", title: "B", type: "task", status: "pending", toolCalls: [], artifactIds: [], episodeTags: [], parents: [{ nodeId: "a", conclusion: "candidate" }] },
+      ],
+      episodes: [],
+      artifacts: [],
+    }), "utf8");
+    const manager = new SessionManager({ dataRoot, persist: true, agentFactory: mockAgentFactory });
+    await manager.createSession({ id: "decision-api" });
+    const app = createServer({ manager }).app;
+    const dependencyId = manager.getTrace("decision-api")?.dependencies?.[0]?.id;
+    expect(dependencyId).toBeTruthy();
+    const response = await app.request(`/sessions/decision-api/trace/dependencies/${dependencyId}/decision`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision: "accept", reason: "reviewed" }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ id: dependencyId, state: "active", confidence: "high" });
+    expect(manager.getTrace("decision-api")?.dependencies?.find((edge) => edge.id === dependencyId)).toMatchObject({ state: "active", confidence: "high" });
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await rm(dataRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 10 });
+  });
+
+  it("lists Auditor reports and only shares one with PI after the user action", async () => {
+    const dataRoot = await mkdtemp(join(tmpdir(), "bp-audit-api-"));
+    const stateDir = join(dataRoot, ".bp", "audit-api");
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(join(stateDir, "trace.json"), JSON.stringify({
+      schemaVersion: "2.0",
+      revision: 1,
+      meta: { sessionId: "audit-api" },
+      nodes: [],
+      episodes: [],
+      artifacts: [],
+    }), "utf8");
+    const report = {
+      id: "audit-1",
+      kind: "deliverable",
+      risk: "medium",
+      summary: "One claim is unverified.",
+      report: "# Audit\nOne claim is unverified.",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    await writeFile(join(stateDir, "trace-changes.jsonl"), `${JSON.stringify({
+      id: "change-audit-1",
+      revision: 1,
+      actor: { type: "agent", name: "auditor" },
+      action: "audit_report_submitted",
+      target: {},
+      metadata: { auditReport: report },
+      createdAt: report.createdAt,
+    })}\n`, "utf8");
+    const manager = new SessionManager({ dataRoot, persist: true, agentFactory: mockAgentFactory });
+    await manager.createSession({ id: "audit-api" });
+    const app = createServer({ manager }).app;
+
+    const listed = await app.request("/sessions/audit-api/audits");
+    expect(listed.status).toBe(200);
+    expect(await listed.json()).toMatchObject({ reports: [expect.objectContaining({ id: "audit-1" })] });
+
+    const shared = await app.request("/sessions/audit-api/audits/audit-1/share-with-pi", { method: "POST" });
+    expect(shared.status).toBe(200);
+    expect(await shared.json()).toMatchObject({ id: "audit-1", sharedWithPiAt: expect.any(String) });
+    manager.shutdown();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await rm(dataRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 10 });
+  });
+
+  it("previews and applies a node-level causal rollback while retaining the target", async () => {
+    const dataRoot = await mkdtemp(join(tmpdir(), "bp-causal-api-"));
+    const sessionId = "causal-api";
+    const stateDir = join(dataRoot, ".bp", sessionId);
+    const workspace = join(dataRoot, "workspaces", sessionId);
+    await mkdir(workspace, { recursive: true });
+    const store = new WorkspaceCheckpointStore(sessionId, workspace, stateDir);
+    await writeFile(join(workspace, "shared.txt"), "A\n", "utf8");
+    const cpA = await store.capture("principal");
+    await writeFile(join(workspace, "a2.txt"), "A2\n", "utf8");
+    const cpA2 = await store.capture("engineer");
+    await writeFile(join(workspace, "shared.txt"), "B\n", "utf8");
+    await writeFile(join(workspace, "b.txt"), "B\n", "utf8");
+    const cpB = await store.capture("engineer");
+    await writeFile(join(stateDir, "trace.json"), JSON.stringify({
+      schemaVersion: "2.0", revision: 1, meta: { sessionId },
+      nodes: [
+        { id: "a", title: "A", type: "task", status: "completed", toolCalls: [], artifactIds: ["cp-a"], episodeTags: [], parents: [] },
+        { id: "a2", title: "A2", type: "task", status: "completed", toolCalls: [], artifactIds: ["cp-a2"], episodeTags: [], parents: [{ nodeId: "a", conclusion: "confirmed", reason: "direct continuation" }] },
+        { id: "b", title: "B", type: "task", status: "completed", toolCalls: [], artifactIds: ["cp-b"], episodeTags: [], parents: [{ nodeId: "a", conclusion: "confirmed", reason: "uses A output" }] },
+      ],
+      dependencies: [],
+      semanticLinks: [],
+      episodes: [],
+      artifacts: [
+        { id: "cp-a", producerNodeId: "a", path: `checkpoint:${cpA.id}`, kind: "checkpoint", checkpointId: cpA.id, checkpoint: cpA, role: "checkpoint" },
+        { id: "cp-a2", producerNodeId: "a2", path: `checkpoint:${cpA2.id}`, kind: "checkpoint", checkpointId: cpA2.id, checkpoint: cpA2, role: "checkpoint" },
+        { id: "cp-b", producerNodeId: "b", path: `checkpoint:${cpB.id}`, kind: "checkpoint", checkpointId: cpB.id, checkpoint: cpB, role: "checkpoint" },
+      ],
+    }), "utf8");
+    const manager = new SessionManager({ dataRoot, persist: true, agentFactory: mockAgentFactory });
+    await manager.createSession({ id: sessionId });
+    const app = createServer({ manager }).app;
+
+    const previewResponse = await app.request(`/sessions/${sessionId}/trace/nodes/a/rollback-preview`);
+    expect(previewResponse.status).toBe(200);
+    const preview = await previewResponse.json() as { stateToken: string; affectedNodeIds: string[]; conflicts: unknown[] };
+    expect(preview.affectedNodeIds).toEqual(["a2", "b"]);
+    expect(preview.conflicts).toEqual([]);
+    const response = await app.request(`/sessions/${sessionId}/trace/nodes/a/rollback`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stateToken: preview.stateToken }),
+    });
+    expect(response.status).toBe(200);
+    const rollbackResult = await response.json() as { recoveryCheckpointId: string };
+    expect(await readFile(join(workspace, "shared.txt"), "utf8")).toBe("A\n");
+    await expect(readFile(join(workspace, "a2.txt"), "utf8")).rejects.toThrow();
+    expect(manager.getTrace(sessionId)?.nodes.filter((node) => ["a2", "b"].includes(node.id)).every((node) => node.revoked)).toBe(true);
+
+    const undoPreviewResponse = await app.request(`/sessions/${sessionId}/trace/checkpoints/${rollbackResult.recoveryCheckpointId}/restore-preview`);
+    const undoPreview = await undoPreviewResponse.json() as { stateToken: string };
+    const undo = await app.request(`/sessions/${sessionId}/trace/checkpoints/${rollbackResult.recoveryCheckpointId}/restore`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ stateToken: undoPreview.stateToken }),
+    });
+    expect(undo.status).toBe(200);
+    expect(await readFile(join(workspace, "shared.txt"), "utf8")).toBe("B\n");
+    expect(manager.getTrace(sessionId)?.nodes.filter((node) => ["a2", "b"].includes(node.id)).every((node) => !node.revoked)).toBe(true);
+    await manager.evictSession(sessionId);
+    await rm(dataRoot, { recursive: true, force: true });
   });
 
   it("full session lifecycle over HTTP", async () => {

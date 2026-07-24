@@ -29,6 +29,8 @@ export interface MailboxMessage {
   content: string;
   msgType: MsgType;
   timestamp: number;
+  /** Host-owned structured delivery context; never rendered as user text. */
+  metadata?: Record<string, unknown>;
 }
 
 /** Per-agent inbox capacity (#76). A write past this is rejected. */

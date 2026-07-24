@@ -8,8 +8,11 @@
  * applied by `toolsForRole` — each role only receives its allowed tools.
  */
 import type { AgentRole, SystemTool } from "../types.js";
+import type { SubagentStatus, TraceNodeRecord } from "@brainpilot/protocol";
+import type { SubagentResult, SubagentTask } from "../subagent-manager.js";
 import { MailboxFullError, type Mailbox, type MsgType } from "../mailbox.js";
-import type { GraphOfTrace } from "../trace.js";
+import type { GraphOfTrace, TraceArtifactInput, TraceAuditTarget } from "../trace.js";
+import type { WorkspaceCheckpointStore } from "../workspace-checkpoints.js";
 import { createSkillSearchTool } from "./skill-search.js";
 import {
   createGetDomainKnowledgeLocalTool,
@@ -22,6 +25,7 @@ export interface ToolDeps {
   fromAgent: string;
   mailbox: Mailbox;
   trace: GraphOfTrace;
+  checkpoints?: WorkspaceCheckpointStore;
   /** Ensure an agent exists (auto-create/resurrect). */
   ensureAgent: (name: string) => Promise<void>;
   /** Destroy an agent (memory only; history kept). */
@@ -46,10 +50,67 @@ export interface ToolDeps {
    * `bp_template/skills/` dir loaded through `additionalSkillPaths`.
    */
   routerSkillsDir: string;
+  /** Present only for persistent experts that may create isolated leaf workers. */
+  spawnSubagents?: (args: { context?: string; tasks: SubagentTask[] }) => Promise<SubagentResult[]>;
+  startSubagents?: (args: { context?: string; tasks: SubagentTask[] }) => Promise<SubagentStatus[]>;
+  waitSubagents?: (childIds: string[]) => Promise<SubagentResult[]>;
+  getSubagents?: (childIds?: string[]) => SubagentStatus[];
+  cancelSubagents?: (childIds: string[]) => Promise<SubagentStatus[]>;
+  listSubagentProfiles?: () => Promise<Array<{ name: string; description: string; builtinTools: string[]; systemTools: string[]; mcp: boolean; modelId?: string; timeoutMs?: number }>>;
+  /** Current host-owned record while the Trace Agent processes one trace event. */
+  currentTraceRecord?: () => TraceNodeRecord | undefined;
+  /** Host-bound immutable target for one asynchronous Auditor turn. */
+  currentTraceAuditTarget?: () => TraceAuditTarget | undefined;
 }
 
 function ok(text: string): { content: [{ type: "text"; text: string }] } {
   return { content: [{ type: "text", text }] };
+}
+
+/** Detail/read tools are deliberately bounded so one graph query cannot eat a turn. */
+const TRACE_DETAIL_MAX_TOKENS = 1500;
+
+function cappedJson(value: unknown, maxTokens = TRACE_DETAIL_MAX_TOKENS): string {
+  const text = JSON.stringify(value, null, 2);
+  const maxChars = maxTokens * 3.5;
+  if (text.length <= maxChars) return text;
+  const suffix = `\n… truncated at ${maxTokens} estimated tokens`;
+  // Reserve the marker itself so the returned result, not merely its raw JSON
+  // prefix, stays within the declared 1500-token detail cap.
+  return `${text.slice(0, Math.max(0, Math.floor(maxChars - suffix.length)))}${suffix}`;
+}
+
+function artifactInputs(value: unknown): TraceArtifactInput[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): TraceArtifactInput[] => {
+    if (typeof item === "string" && item) return [{ path: item }];
+    if (!item || typeof item !== "object") return [];
+    const input = item as Record<string, unknown>;
+    if (typeof input.path !== "string" || !input.path) return [];
+    return [{
+      ...(typeof input.id === "string" ? { id: input.id } : {}),
+      path: input.path,
+      ...(typeof input.kind === "string" ? { kind: input.kind } : {}),
+      ...(typeof input.type === "string" ? { type: input.type } : {}),
+      ...(typeof input.producer_node_id === "string" ? { producerNodeId: input.producer_node_id } : {}),
+      ...(typeof input.producerNodeId === "string" ? { producerNodeId: input.producerNodeId } : {}),
+      ...(typeof input.blob_hash === "string" ? { blobHash: input.blob_hash } : {}),
+      ...(typeof input.blobHash === "string" ? { blobHash: input.blobHash } : {}),
+    }];
+  });
+}
+
+async function attachCheckpointWithGitEvidence(
+  deps: ToolDeps,
+  nodeId: string,
+  checkpointId: string,
+): Promise<void> {
+  if (!deps.checkpoints) return;
+  const [[checkpoint], files] = await Promise.all([
+    deps.checkpoints.refs([checkpointId]),
+    deps.checkpoints.provenance(checkpointId),
+  ]);
+  if (checkpoint) deps.trace.attachCheckpoint(nodeId, checkpoint, files ?? []);
 }
 
 export function createSendMessageTool(deps: ToolDeps): SystemTool {
@@ -67,6 +128,12 @@ export function createSendMessageTool(deps: ToolDeps): SystemTool {
     },
     execute: async (params: Record<string, unknown>) => {
       const to = (params.to as string) ?? "principal";
+      if (deps.fromAgent === "auditor" && deps.currentTraceAuditTarget?.()) {
+        return { ...ok("A bound GoT audit is a single-turn review and cannot delegate or message other agents"), isError: true };
+      }
+      if (deps.fromAgent === "auditor" && to === "principal") {
+        return { ...ok("Auditor reports are user-gated and cannot be sent directly to PI"), isError: true };
+      }
       const content = String(params.content ?? "");
       const msgType = (params.msg_type as MsgType) ?? deriveMsgType(deps.fromAgent, to);
       await deps.ensureAgent(to);
@@ -163,6 +230,128 @@ export function createDestroyAgentTool(deps: ToolDeps): SystemTool {
   };
 }
 
+export function createSpawnSubagentTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "spawn_subagent",
+    description:
+      "Run 1-4 context-isolated leaf subagents in parallel. By default this waits for structured results; " +
+      "set wait=false to receive child ids immediately, continue other work, then use wait_subagent or get_subagent. " +
+      "Pass all required background explicitly; children do not inherit your conversation.",
+    parameters: {
+      type: "object",
+      properties: {
+        context: { type: "string", description: "Optional shared background for every child." },
+        wait: { type: "boolean", description: "Wait for all results. Defaults to true; false launches in the background." },
+        tasks: {
+          type: "array", minItems: 1, maxItems: 4,
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string" },
+              profile: { type: "string", description: "Profile name from list_subagent_profiles." },
+              task: { type: "string" },
+              inputs: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    scope: { type: "string", enum: ["workspace", "attachments", "data", "shared"] },
+                    path: { type: "string" },
+                    alias: { type: "string" },
+                    mode: { type: "string", enum: ["copy", "reference"] },
+                  },
+                  required: ["scope", "path"],
+                },
+              },
+            },
+            required: ["profile", "task"],
+          },
+        },
+      },
+      required: ["tasks"],
+    },
+    execute: async (params) => {
+      if (!deps.spawnSubagents) return { ...ok("subagent spawning is unavailable"), isError: true };
+      const tasks = Array.isArray(params.tasks) ? params.tasks as SubagentTask[] : [];
+      const args = {
+        ...(typeof params.context === "string" ? { context: params.context } : {}),
+        tasks,
+      };
+      if (params.wait === false) {
+        if (!deps.startSubagents) return { ...ok("background subagent spawning is unavailable"), isError: true };
+        const subagents = await deps.startSubagents(args);
+        return ok(JSON.stringify({ waiting: false, subagents }, null, 2));
+      }
+      const results = await deps.spawnSubagents(args);
+      return ok(JSON.stringify({ results }, null, 2));
+    },
+  };
+}
+
+function childIdsFrom(params: Record<string, unknown>): string[] {
+  return Array.isArray(params.child_ids) ? params.child_ids.map(String) : [];
+}
+
+export function createWaitSubagentTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "wait_subagent",
+    description: "Wait for previously launched subagents to reach terminal states and return their structured results in the requested order.",
+    parameters: {
+      type: "object",
+      properties: { child_ids: { type: "array", minItems: 1, maxItems: 32, items: { type: "string" } } },
+      required: ["child_ids"],
+    },
+    execute: async (params) => {
+      if (!deps.waitSubagents) return { ...ok("subagent waiting is unavailable"), isError: true };
+      return ok(JSON.stringify({ results: await deps.waitSubagents(childIdsFrom(params)) }, null, 2));
+    },
+  };
+}
+
+export function createGetSubagentTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "get_subagent",
+    description: "Get current status for your subagents without waiting. Omit child_ids to list all subagents you created.",
+    parameters: {
+      type: "object",
+      properties: { child_ids: { type: "array", maxItems: 32, items: { type: "string" } } },
+    },
+    execute: async (params) => {
+      if (!deps.getSubagents) return { ...ok("subagent status is unavailable"), isError: true };
+      const ids = childIdsFrom(params);
+      return ok(JSON.stringify({ subagents: deps.getSubagents(ids.length ? ids : undefined) }, null, 2));
+    },
+  };
+}
+
+export function createCancelSubagentTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "cancel_subagent",
+    description: "Cancel one or more queued or running subagents that you created. Terminal subagents are returned unchanged.",
+    parameters: {
+      type: "object",
+      properties: { child_ids: { type: "array", minItems: 1, maxItems: 32, items: { type: "string" } } },
+      required: ["child_ids"],
+    },
+    execute: async (params) => {
+      if (!deps.cancelSubagents) return { ...ok("subagent cancellation is unavailable"), isError: true };
+      return ok(JSON.stringify({ subagents: await deps.cancelSubagents(childIdsFrom(params)) }, null, 2));
+    },
+  };
+}
+
+export function createListSubagentProfilesTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "list_subagent_profiles",
+    description: "List the built-in and deployment-defined subagent profiles this agent is authorized to launch.",
+    parameters: { type: "object", properties: {} },
+    execute: async () => {
+      if (!deps.listSubagentProfiles) return { ...ok("subagent profile discovery is unavailable"), isError: true };
+      return ok(JSON.stringify({ profiles: await deps.listSubagentProfiles() }, null, 2));
+    },
+  };
+}
+
 export function createRecordTraceTool(deps: ToolDeps): SystemTool {
   return {
     name: "record_trace",
@@ -175,6 +364,16 @@ export function createRecordTraceTool(deps: ToolDeps): SystemTool {
       properties: {
         description: { type: "string" },
         artifacts: { type: "array", items: { type: "string" } },
+        artifact_inputs: {
+          type: "array",
+          items: { type: "object", properties: { path: { type: "string" }, type: { type: "string" }, producer_node_id: { type: "string" } }, required: ["path"] },
+          description: "Artifacts consumed by this work; registry references are preferred.",
+        },
+        artifact_outputs: {
+          type: "array",
+          items: { type: "object", properties: { path: { type: "string" }, type: { type: "string" }, blob_hash: { type: "string" } }, required: ["path"] },
+          description: "Artifacts produced by this work.",
+        },
         context: { type: "string" },
       },
       required: ["description"],
@@ -184,15 +383,32 @@ export function createRecordTraceTool(deps: ToolDeps): SystemTool {
       // Instead it dispatches a [Trace Event] envelope into the trace agent's
       // mailbox; the trace agent — a real Pi AgentSession — receives it and
       // calls create_trace_node / update_trace_node / add_trace_relation as the
-      // editor. This keeps the trace agent's status authentically live in the
+      // editor. The host binds the source record and checkpoint to the mailbox
+      // delivery; Trace only decides which logical research node receives it.
+      // This keeps the trace agent's status authentically live in the
       // Agents panel (otherwise it would be a permanently-dormant placeholder)
       // and lets the trace agent merge/dedupe across multiple sources, which is
       // exactly the persona we already ship for it.
       const description = String(params.description ?? "");
       const context = String(params.context ?? "");
       const artifacts = (params.artifacts as string[]) ?? [];
+      const inputs = artifactInputs(params.artifact_inputs);
+      const outputs = artifactInputs(params.artifact_outputs);
+      const checkpoint = await deps.checkpoints?.capture(deps.fromAgent);
+      const gitEvidence = checkpoint ? await deps.checkpoints?.provenance(checkpoint.id).catch(() => undefined) : undefined;
+      const record: TraceNodeRecord = {
+        sourceAgent: deps.fromAgent,
+        description,
+        ...(context ? { context } : {}),
+        ...(checkpoint ? { checkpointId: checkpoint.id } : {}),
+        createdAt: new Date().toISOString(),
+      };
       const lines = [`[Trace Event]`, `Description: ${description}`];
       if (context) lines.push(`Context: ${context}`);
+      if (checkpoint) lines.push(`Checkpoint-ID: ${checkpoint.id}`);
+      if (inputs.length) lines.push(`Artifact-Inputs: ${JSON.stringify(inputs)}`);
+      if (outputs.length) lines.push(`Artifact-Outputs: ${JSON.stringify(outputs)}`);
+      if (gitEvidence?.length) lines.push(`Git-Evidence: ${JSON.stringify(gitEvidence)}`);
       lines.push("", "Artifacts:");
       if (artifacts.length === 0) {
         lines.push("(none)");
@@ -212,6 +428,7 @@ export function createRecordTraceTool(deps: ToolDeps): SystemTool {
           toAgent: "trace",
           content: envelope,
           msgType: "trace_event",
+          metadata: { traceRecord: record },
         });
       } catch (err) {
         if (err instanceof MailboxFullError) {
@@ -236,26 +453,49 @@ export function createTraceNodeTool(deps: ToolDeps): SystemTool {
       properties: {
         title: { type: "string" },
         type: { type: "string" },
-        status: { type: "string" },
+        status: { type: "string", enum: ["completed", "failed"] },
         description: { type: "string" },
-        parent_id: { type: "string" },
+        confidence: { type: "string", enum: ["low", "medium", "high"] },
+        confidence_reason: { type: "string", description: "Why current records and evidence support this confidence." },
+        parent_candidates: {
+          type: "array",
+          items: { type: "object", properties: { node_id: { type: "string" }, reason: { type: "string" } }, required: ["node_id", "reason"] },
+          description: "Possible causal upstream nodes. Trace proposes; Auditor confirms.",
+        },
+        artifact_inputs: { type: "array", items: { type: "object", properties: { path: { type: "string" }, type: { type: "string" }, producer_node_id: { type: "string" } }, required: ["path"] } },
+        artifact_outputs: { type: "array", items: { type: "object", properties: { path: { type: "string" }, type: { type: "string" }, blob_hash: { type: "string" } }, required: ["path"] } },
       },
-      required: ["title"],
+      required: ["title", "confidence", "confidence_reason"],
     },
     execute: async (params: Record<string, unknown>) => {
-      // Honour an explicit parent_id; otherwise chain to the most recent node so
-      // the graph stays connected instead of accumulating orphan nodes.
-      const explicitParent = params.parent_id ? String(params.parent_id) : undefined;
-      const parentId = explicitParent ?? deps.trace.getLastNodeId();
-      const relation = explicitParent ? "parent" : "follows";
+      if ((params.confidence !== "low" && params.confidence !== "medium" && params.confidence !== "high") || !String(params.confidence_reason ?? "").trim()) {
+        return { ...ok("confidence and a non-empty confidence_reason are required"), isError: true };
+      }
+      const record = deps.currentTraceRecord?.();
       const node = deps.trace.createNode({
         title: String(params.title ?? ""),
         type: params.type ? String(params.type) : undefined,
-        status: params.status ? String(params.status) : undefined,
+        status: params.status === "failed" ? "failed" : "completed",
+        executionResult: params.status === "failed" ? "failed" : "completed",
         description: params.description ? String(params.description) : undefined,
-        agent: deps.fromAgent,
-        parents: parentId ? [{ id: parentId, relation }] : undefined,
+        confidence: params.confidence === "high" || params.confidence === "medium" ? params.confidence : "low",
+        confidenceReason: String(params.confidence_reason ?? ""),
+        agent: record?.sourceAgent ?? deps.fromAgent,
+        records: record ? [record] : [],
+        changeActor: { type: "agent", name: deps.fromAgent },
+        artifactInputs: artifactInputs(params.artifact_inputs),
+        artifactOutputs: artifactInputs(params.artifact_outputs),
       });
+      for (const value of Array.isArray(params.parent_candidates) ? params.parent_candidates : []) {
+        if (!value || typeof value !== "object") continue;
+        const candidate = value as Record<string, unknown>;
+        if (typeof candidate.node_id !== "string" || typeof candidate.reason !== "string") continue;
+        deps.trace.proposeCausalParent(node.id, candidate.node_id, candidate.reason, { type: "agent", name: deps.fromAgent });
+      }
+      const checkpointId = record?.checkpointId ?? (typeof params.checkpoint_id === "string" ? params.checkpoint_id : undefined);
+      if (checkpointId && deps.checkpoints) {
+        await attachCheckpointWithGitEvidence(deps, node.id, checkpointId);
+      }
       return ok(`node ${node.id} created`);
     },
   };
@@ -269,19 +509,49 @@ export function createUpdateTraceNodeTool(deps: ToolDeps): SystemTool {
       type: "object",
       properties: {
         node_id: { type: "string" },
-        status: { type: "string" },
+        title: { type: "string" },
+        description: { type: "string" },
+        status: { type: "string", enum: ["completed", "failed"] },
         summary: { type: "string" },
         content: { type: "string" },
+        confidence: { type: "string", enum: ["low", "medium", "high"] },
+        confidence_reason: { type: "string", description: "Required re-evaluation after every node update, even if unchanged." },
+        artifact_outputs: { type: "array", items: { type: "object", properties: { path: { type: "string" }, type: { type: "string" } }, required: ["path"] } },
+        parent_candidates: {
+          type: "array",
+          items: { type: "object", properties: { node_id: { type: "string" }, reason: { type: "string" } }, required: ["node_id", "reason"] },
+        },
       },
-      required: ["node_id"],
+      required: ["node_id", "confidence", "confidence_reason"],
     },
     execute: async (params: Record<string, unknown>) => {
       const id = String(params.node_id ?? "");
+      if (deps.trace.getNodeV2(id)?.revoked) return { ...ok(`node ${id} is revoked; create a new node instead`), isError: true };
+      if ((params.confidence !== "low" && params.confidence !== "medium" && params.confidence !== "high") || !String(params.confidence_reason ?? "").trim()) {
+        return { ...ok("confidence and a non-empty confidence_reason are required for every node update"), isError: true };
+      }
+      const record = deps.currentTraceRecord?.();
       const updates: Record<string, unknown> = {};
       for (const k of ["status", "summary", "content", "title", "description"]) {
         if (params[k] !== undefined) updates[k] = params[k];
       }
-      const node = deps.trace.updateNode(id, updates);
+      if (params.status === "completed" || params.status === "failed") updates.executionResult = params.status;
+      updates.confidence = params.confidence === "high" || params.confidence === "medium" ? params.confidence : "low";
+      updates.confidenceReason = String(params.confidence_reason ?? "");
+      const outputs = artifactInputs(params.artifact_outputs);
+      if (outputs.length) updates.artifacts = outputs.map((artifact) => ({ path: artifact.path, type: artifact.type }));
+      const node = deps.trace.updateNode(id, updates, { type: "agent", name: deps.fromAgent });
+      if (node && record) deps.trace.appendRecord(id, record, { type: "agent", name: deps.fromAgent });
+      for (const value of Array.isArray(params.parent_candidates) ? params.parent_candidates : []) {
+        if (!value || typeof value !== "object") continue;
+        const candidate = value as Record<string, unknown>;
+        if (typeof candidate.node_id !== "string" || typeof candidate.reason !== "string") continue;
+        deps.trace.proposeCausalParent(id, candidate.node_id, candidate.reason, { type: "agent", name: deps.fromAgent });
+      }
+      const checkpointId = record?.checkpointId ?? (typeof params.checkpoint_id === "string" ? params.checkpoint_id : undefined);
+      if (node && checkpointId && deps.checkpoints) {
+        await attachCheckpointWithGitEvidence(deps, id, checkpointId);
+      }
       return node ? ok(`node ${id} updated`) : { ...ok(`node ${id} not found`), isError: true };
     },
   };
@@ -292,18 +562,16 @@ export function createAddTraceRelationTool(deps: ToolDeps): SystemTool {
     name: "add_trace_relation",
     description:
       "Add a directed dependency edge between two trace nodes. DIRECTION MATTERS: " +
-      "`from_id` is the PREREQUISITE (the earlier source work that must exist first), " +
+      "`from_id` is the PREREQUISITE (the source work that must exist first), " +
       "`to_id` is the DEPENDENT (the later downstream work that relies on it). The " +
       "edge points from_id ──▶ to_id, read as \"to_id depends_on from_id\". " +
       "Example: a librarian survey is the prerequisite of an experimentalist synthesis, " +
       "so call add_trace_relation(from_id=<survey>, to_id=<synthesis>) — NOT the reverse. " +
-      "Rule of thumb: the prerequisite (from_id) is almost always the node that was " +
-      "created earlier; if you find yourself pointing from a later node to an earlier " +
-      "one, you have the arguments backwards.",
+      "Do not infer this merely from time order; use a semantic reason or evidence.",
     parameters: {
       type: "object",
       properties: {
-        from_id: { type: "string", description: "Prerequisite / earlier source node." },
+        from_id: { type: "string", description: "Prerequisite source node." },
         to_id: { type: "string", description: "Dependent / later downstream node." },
         explanation: { type: "string" },
       },
@@ -322,12 +590,273 @@ export function createAddTraceRelationTool(deps: ToolDeps): SystemTool {
   };
 }
 
+/** Trace may suggest an edge, never activate an official dependency itself. */
+export function createProposeTraceDependencyTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "propose_trace_dependency",
+    description:
+      "Propose (do not activate) a prerequisite→dependent dependency. Use only when the evidence supports a candidate; time order alone is not evidence.",
+    parameters: {
+      type: "object",
+      properties: {
+        prerequisite_id: { type: "string" },
+        dependent_id: { type: "string" },
+        reason: { type: "string" },
+        evidence: {
+          type: "array",
+          items: { type: "object", properties: { source: { type: "string" }, kind: { type: "string" }, detail: { type: "string" }, artifact_id: { type: "string" } }, required: ["source", "kind"] },
+        },
+      },
+      required: ["prerequisite_id", "dependent_id"],
+    },
+    execute: async (params: Record<string, unknown>) => {
+      const evidence = Array.isArray(params.evidence)
+        ? params.evidence.flatMap((value) => {
+            if (!value || typeof value !== "object") return [];
+            const item = value as Record<string, unknown>;
+            if (typeof item.source !== "string" || typeof item.kind !== "string") return [];
+            return [{
+              source: item.source,
+              kind: item.kind,
+              ...(typeof item.detail === "string" ? { detail: item.detail } : {}),
+              ...(typeof item.artifact_id === "string" ? { artifactId: item.artifact_id } : {}),
+            }];
+          })
+        : undefined;
+      const result = deps.trace.proposeDependency({
+        prerequisiteId: String(params.prerequisite_id ?? ""),
+        dependentId: String(params.dependent_id ?? ""),
+        ...(typeof params.reason === "string" ? { reason: params.reason } : {}),
+        origin: "trace",
+        evidence,
+      });
+      return result.ok
+        ? ok(`candidate dependency ${result.dependency!.id} recorded as ${result.dependency!.state}/${result.dependency!.confidence}`)
+        : { ...ok(`dependency proposal rejected: ${result.error ?? "unknown error"}`), isError: true };
+    },
+  };
+}
+
+export function createTraceEpisodeTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "create_trace_episode",
+    description: "Create a non-authoritative Trace presentation episode.",
+    parameters: { type: "object", properties: { title: { type: "string" }, description: { type: "string" } }, required: ["title"] },
+    execute: async (params) => {
+      const episode = deps.trace.createEpisode({ title: String(params.title ?? ""), ...(typeof params.description === "string" ? { description: params.description } : {}) });
+      return ok(`episode ${episode.id} created`);
+    },
+  };
+}
+
+export function renameTraceEpisodeTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "rename_trace_episode",
+    description: "Rename a Trace presentation episode; this cannot change dependencies or host facts.",
+    parameters: { type: "object", properties: { episode_id: { type: "string" }, title: { type: "string" }, description: { type: "string" } }, required: ["episode_id", "title"] },
+    execute: async (params) => {
+      const episode = deps.trace.renameEpisode(String(params.episode_id ?? ""), String(params.title ?? ""), typeof params.description === "string" ? params.description : undefined);
+      return episode ? ok(`episode ${episode.id} renamed`) : { ...ok("episode not found"), isError: true };
+    },
+  };
+}
+
+export function mergeTraceEpisodesTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "merge_trace_episodes",
+    description: "Merge presentation episodes and reassign their nodes without changing graph facts.",
+    parameters: { type: "object", properties: { target_episode_id: { type: "string" }, source_episode_ids: { type: "array", items: { type: "string" } } }, required: ["target_episode_id", "source_episode_ids"] },
+    execute: async (params) => {
+      const episode = deps.trace.mergeEpisodes(String(params.target_episode_id ?? ""), Array.isArray(params.source_episode_ids) ? params.source_episode_ids.filter((id): id is string => typeof id === "string") : []);
+      return episode ? ok(`episodes merged into ${episode.id}`) : { ...ok("target episode not found"), isError: true };
+    },
+  };
+}
+
+export function splitTraceEpisodeTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "split_trace_episode",
+    description: "Split an episode into presentation-only episodes and reassign listed nodes.",
+    parameters: {
+      type: "object",
+      properties: {
+        episode_id: { type: "string" },
+        groups: { type: "array", items: { type: "object", properties: { title: { type: "string" }, node_ids: { type: "array", items: { type: "string" } }, description: { type: "string" } }, required: ["title", "node_ids"] } },
+      },
+      required: ["episode_id", "groups"],
+    },
+    execute: async (params) => {
+      const groups = Array.isArray(params.groups) ? params.groups.flatMap((value) => {
+        if (!value || typeof value !== "object") return [];
+        const group = value as Record<string, unknown>;
+        if (typeof group.title !== "string") return [];
+        return [{ title: group.title, nodeIds: Array.isArray(group.node_ids) ? group.node_ids.filter((id): id is string => typeof id === "string") : [], ...(typeof group.description === "string" ? { description: group.description } : {}) }];
+      }) : [];
+      const episodes = deps.trace.splitEpisode(String(params.episode_id ?? ""), groups);
+      return episodes ? ok(JSON.stringify({ episodeIds: episodes.map((episode) => episode.id) })) : { ...ok("episode not found"), isError: true };
+    },
+  };
+}
+
+export function assignTraceEpisodeTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "assign_trace_episode",
+    description: "Assign one node's primary episode and optional presentation tags only.",
+    parameters: { type: "object", properties: { node_id: { type: "string" }, episode_id: { type: "string" }, tags: { type: "array", items: { type: "string" } } }, required: ["node_id"] },
+    execute: async (params) => {
+      const node = deps.trace.assignEpisode(
+        String(params.node_id ?? ""),
+        typeof params.episode_id === "string" ? params.episode_id : undefined,
+        Array.isArray(params.tags) ? params.tags.filter((tag): tag is string => typeof tag === "string") : undefined,
+      );
+      return node ? ok(`node ${node.id} episode updated`) : { ...ok("node or episode not found"), isError: true };
+    },
+  };
+}
+
 export function createGetTraceGraphTool(deps: ToolDeps): SystemTool {
   return {
     name: "get_trace_graph",
     description: "Get the current Graph of Trace as JSON.",
     parameters: { type: "object", properties: {} },
-    execute: async () => ok(JSON.stringify(deps.trace.getGraph())),
+    execute: async () => ok(JSON.stringify(deps.trace.getActiveGraph())),
+  };
+}
+
+/** Principal-only bounded trace readers; no Principal full-graph tool exists. */
+export function createGetTraceNodeTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "get_trace_node",
+    description: "Read one Trace node with its official/candidate dependencies, semantic links, episode, and artifacts.",
+    parameters: { type: "object", properties: { node_id: { type: "string" } }, required: ["node_id"] },
+    execute: async (params) => {
+      const detail = deps.trace.getNodeDetail(String(params.node_id ?? ""));
+      return detail ? ok(cappedJson(detail)) : { ...ok("trace node not found"), isError: true };
+    },
+  };
+}
+
+export function createGetTraceNeighborhoodTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "get_trace_neighborhood",
+    description: "Read a bounded local Trace neighborhood around one node; use this instead of a full graph.",
+    parameters: { type: "object", properties: { node_id: { type: "string" }, depth: { type: "number", minimum: 0, maximum: 4 } }, required: ["node_id"] },
+    execute: async (params) => {
+      const neighborhood = deps.trace.getNeighborhood(String(params.node_id ?? ""), typeof params.depth === "number" ? params.depth : 1);
+      return neighborhood ? ok(cappedJson(neighborhood)) : { ...ok("trace node not found"), isError: true };
+    },
+  };
+}
+
+export function createSearchTraceTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "search_trace",
+    description: "Search concise agent reports and node metadata in Trace; returns a bounded set of matching details.",
+    parameters: { type: "object", properties: { query: { type: "string" }, limit: { type: "number", minimum: 1, maximum: 100 } }, required: ["query"] },
+    execute: async (params) => ok(cappedJson(deps.trace.search(String(params.query ?? ""), typeof params.limit === "number" ? params.limit : 12))),
+  };
+}
+
+/** Auditor-only mutation surface: append one bounded node/parent conclusion. */
+export function createEditTraceReviewTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "edit_trace_review",
+    description: "Review one Trace node or one proposed causal parent. Only conclusion and reason may be changed.",
+    parameters: {
+      type: "object",
+      properties: {
+        conclusion: { type: "string", enum: ["approve", "reject", "uncertain"] },
+        reason: { type: "string" },
+      },
+      required: ["conclusion", "reason"],
+    },
+    execute: async (params) => {
+      const conclusion = params.conclusion;
+      if (conclusion !== "approve" && conclusion !== "reject" && conclusion !== "uncertain") {
+        return { ...ok("invalid review conclusion"), isError: true };
+      }
+      const target = deps.currentTraceAuditTarget?.();
+      if (!target) return { ...ok("no host-bound trace audit target for this turn"), isError: true };
+      const success = deps.trace.review(
+        target.nodeId,
+        conclusion,
+        String(params.reason ?? ""),
+        { type: "agent", name: deps.fromAgent },
+        target.parentNodeId,
+        target.fingerprint,
+      );
+      return success ? ok("trace review recorded") : { ...ok("review rejected: target changed, missing, revoked, or cyclic; it will be re-queued"), isError: true };
+    },
+  };
+}
+
+export function createGetTraceDiffTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "get_trace_diff",
+    description: "Read the latest checkpoint diff for one active Trace node, optionally limited to one path.",
+    parameters: {
+      type: "object",
+      properties: { node_id: { type: "string" }, path: { type: "string" } },
+      required: ["node_id"],
+    },
+    execute: async (params) => {
+      if (!deps.checkpoints) return { ...ok("checkpoint store unavailable"), isError: true };
+      const node = deps.trace.getNode(String(params.node_id ?? ""));
+      if (!node || node.revoked) return { ...ok("trace node not found"), isError: true };
+      const checkpoint = node.checkpoints?.at(-1);
+      if (!checkpoint) return { ...ok("node has no checkpoint"), isError: true };
+      if (typeof params.path === "string" && params.path) {
+        const diff = await deps.checkpoints.diff(checkpoint.id, params.path);
+        return ok(diff ?? "");
+      }
+      const detail = await deps.checkpoints.detail(checkpoint.id);
+      return ok(cappedJson(detail));
+    },
+  };
+}
+
+export function createSubmitAuditReportTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "submit_audit_report",
+    description: "Persist the completed audit for the user. This never notifies PI.",
+    parameters: {
+      type: "object",
+      properties: {
+        risk: { type: "string", enum: ["low", "medium", "high"] },
+        summary: { type: "string" },
+        report: { type: "string", description: "Complete Markdown audit report with concrete evidence." },
+      },
+      required: ["risk", "summary", "report"],
+    },
+    execute: async (params) => {
+      if (params.risk !== "low" && params.risk !== "medium" && params.risk !== "high") {
+        return { ...ok("invalid audit risk"), isError: true };
+      }
+      const summary = String(params.summary ?? "").trim();
+      const reportBody = String(params.report ?? "").trim();
+      if (!summary || !reportBody) return { ...ok("summary and report are required"), isError: true };
+      const target = deps.currentTraceAuditTarget?.();
+      const report = deps.trace.submitAuditReport({
+        kind: target ? "trace" : "deliverable",
+        ...(target ? { target: { nodeId: target.nodeId, ...(target.parentNodeId ? { parentNodeId: target.parentNodeId } : {}) } } : {}),
+        risk: params.risk,
+        summary,
+        report: reportBody,
+      });
+      return ok(`audit report ${report.id} saved for the user`);
+    },
+  };
+}
+
+export function createGetAuditReportTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "get_audit_report",
+    description: "Read one user-shared Auditor report by id.",
+    parameters: { type: "object", properties: { audit_id: { type: "string" } }, required: ["audit_id"] },
+    execute: async (params) => {
+      const report = deps.trace.getAuditReports().find((item) => item.id === String(params.audit_id ?? "") && item.sharedWithPiAt);
+      return report ? ok(cappedJson(report, 3000)) : { ...ok("shared audit report not found"), isError: true };
+    },
   };
 }
 
@@ -358,8 +887,25 @@ export function allSystemTools(
     createTraceNodeTool(deps),
     createUpdateTraceNodeTool(deps),
     createAddTraceRelationTool(deps),
+    createProposeTraceDependencyTool(deps),
+    createTraceEpisodeTool(deps),
+    renameTraceEpisodeTool(deps),
+    mergeTraceEpisodesTool(deps),
+    splitTraceEpisodeTool(deps),
+    assignTraceEpisodeTool(deps),
     createGetTraceGraphTool(deps),
+    createGetTraceNodeTool(deps),
+    createGetTraceNeighborhoodTool(deps),
+    createSearchTraceTool(deps),
+    createEditTraceReviewTool(deps),
+    createGetTraceDiffTool(deps),
+    createSubmitAuditReportTool(deps),
+    createGetAuditReportTool(deps),
   ];
+  if (deps.spawnSubagents) {
+    tools.push(createSpawnSubagentTool(deps));
+    tools.push(createWaitSubagentTool(deps), createGetSubagentTool(deps), createCancelSubagentTool(deps), createListSubagentProfilesTool(deps));
+  }
   if (isToolEnabled(toggles, "skill_search")) {
     tools.push(createSkillSearchTool(deps));
   }
@@ -391,11 +937,22 @@ export const AGENT_TOOL_CONFIG: Record<string, string[]> = {
     "destroy_agent",
     "record_trace",
     "ask_user",
+    "get_trace_node",
+    "get_trace_neighborhood",
+    "search_trace",
+    "get_audit_report",
     "skill_search",
     "get_domain_knowledge_local",
     "search_papers_local",
   ],
-  trace: ["create_trace_node", "update_trace_node", "add_trace_relation", "get_trace_graph"],
+  trace: [
+    "create_trace_node",
+    "update_trace_node",
+    "get_trace_graph",
+    "get_trace_node",
+    "get_trace_neighborhood",
+    "search_trace",
+  ],
   expert: [
     "send_message",
     "record_trace",
@@ -403,14 +960,32 @@ export const AGENT_TOOL_CONFIG: Record<string, string[]> = {
     "get_domain_knowledge_local",
     "search_papers_local",
   ],
-  // Auditor: comms + self-trace only. Deliberately NO `get_trace_graph` —
-  // evidence is restricted to the session workspace; the audit must not
-  // dredge the trace graph or other agents' internal state. skill_search and
-  // the local KB tools are included so an audit can resolve a methodology
-  // skill referenced in a draft and verify a cited claim against the KB.
+  librarian: [
+    "send_message", "record_trace", "spawn_subagent", "wait_subagent", "get_subagent", "cancel_subagent", "list_subagent_profiles", "skill_search",
+    "get_domain_knowledge_local", "search_papers_local",
+  ],
+  engineer: [
+    "send_message", "record_trace", "spawn_subagent", "wait_subagent", "get_subagent", "cancel_subagent", "list_subagent_profiles", "skill_search",
+    "get_domain_knowledge_local", "search_papers_local",
+  ],
+  experimentalist: [
+    "send_message", "record_trace", "spawn_subagent", "wait_subagent", "get_subagent", "cancel_subagent", "list_subagent_profiles", "skill_search",
+    "get_domain_knowledge_local", "search_papers_local",
+  ],
+  // Auditor gets bounded Trace readers and one review-only mutation tool.
   auditor: [
     "send_message",
-    "record_trace",
+    "get_trace_node",
+    "get_trace_neighborhood",
+    "search_trace",
+    "edit_trace_review",
+    "get_trace_diff",
+    "submit_audit_report",
+    "spawn_subagent",
+    "wait_subagent",
+    "get_subagent",
+    "cancel_subagent",
+    "list_subagent_profiles",
     "skill_search",
     "get_domain_knowledge_local",
     "search_papers_local",
@@ -419,6 +994,11 @@ export const AGENT_TOOL_CONFIG: Record<string, string[]> = {
   writer: [
     "send_message",
     "record_trace",
+    "spawn_subagent",
+    "wait_subagent",
+    "get_subagent",
+    "cancel_subagent",
+    "list_subagent_profiles",
     "ask_user",
     "skill_search",
     "get_domain_knowledge_local",
@@ -461,11 +1041,12 @@ export const BUILTIN_TOOL_CONFIG_BY_NAME: Record<string, string[]> = {
   experimentalist: ["read", "write", "edit", "bash", "grep", "find", "glob", "ls"],
   writer: ["read", "write", "edit", "grep", "find", "glob", "ls"],
   librarian: ["read", "grep", "find", "glob"],
-  // Auditor: read-only inspection + `write` for its own audit report. NO `edit`
-  // (must not modify other agents' artefacts). `bash` is included for
+  // Auditor: read-only inspection. Reports are persisted through the
+  // user-gated submit_audit_report tool; no workspace write/edit access.
+  // `bash` is included for
   // grep/awk/jq/diff style filesystem inspection — its read-only discipline is
   // enforced by the auditor persona, not by the tool whitelist.
-  auditor: ["read", "grep", "find", "glob", "bash", "write"],
+  auditor: ["read", "grep", "find", "glob", "bash"],
 };
 
 export function systemToolNamesForRole(role: AgentRole, agentName: string): string[] {

@@ -164,7 +164,7 @@ describe("Trace Agent — record_trace dispatches to a spawned trace agent", () 
         // Trace consumes the envelope and writes a node — exercises a real run.
         onPrompt: (text) =>
           text.includes("[Trace Event]")
-            ? { tool: "create_trace_node", args: { title: "a decision" } }
+            ? { tool: "create_trace_node", args: { title: "a decision", confidence: "medium", confidence_reason: "Source record is available." } }
             : undefined,
       },
     });
@@ -205,7 +205,7 @@ describe("Trace Agent — record_trace dispatches to a spawned trace agent", () 
       trace: {
         onPrompt: (text) =>
           text.includes("[Trace Event]")
-            ? { tool: "create_trace_node", args: { title: "a decision" } }
+            ? { tool: "create_trace_node", args: { title: "a decision", confidence: "medium", confidence_reason: "Source record is available." } }
             : undefined,
       },
     });
@@ -220,5 +220,31 @@ describe("Trace Agent — record_trace dispatches to a spawned trace agent", () 
     const state = m.getSessionState(s.id);
     expect(state).toBeDefined();
     expect(state!.runState.active).toBe(false);
+  });
+
+  it("dispatches one independent asynchronous Auditor review after Trace mutation", async () => {
+    const factory = scriptedFactory({
+      principal: {
+        onPrompt: (_text, turn) => turn === 1
+          ? { tool: "record_trace", args: { description: "a conclusion" } }
+          : undefined,
+      },
+      trace: {
+        onPrompt: (text) => text.includes("[Trace Event]")
+          ? { tool: "create_trace_node", args: { title: "Conclusion", confidence: "medium", confidence_reason: "One result file supports it." } }
+          : undefined,
+      },
+      auditor: {
+        onPrompt: (text) => text.includes("后台 GoT 审计")
+          ? { tool: "edit_trace_review", args: { conclusion: "approve", reason: "The bound record supports this node." } }
+          : undefined,
+      },
+    });
+    const m = new SessionManager({ persist: false, agentFactory: factory });
+    const s = await m.createSession();
+
+    await m.sendMessage(s.id, "go");
+    await waitFor(() => m.getTrace(s.id)?.nodes[0]?.reviewConclusion === "approved");
+    expect(m.listAgents(s.id).map((agent) => agent.name)).toContain("auditor");
   });
 });

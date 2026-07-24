@@ -104,6 +104,12 @@ const PI_ALLOWED_TOOLS = new Set([
   "send_message",
   "ask_user",
   "get_trace_graph",
+  "get_trace_node",
+  "get_trace_neighborhood",
+  "search_trace",
+  "get_trace_node",
+  "get_trace_neighborhood",
+  "search_trace",
 ]);
 
 /**
@@ -192,7 +198,11 @@ export function makeTraceReminderExt(deps: TraceReminderDeps): (pi: PiExtensionA
     });
 
     pi.on("agent_end", (e) => {
-      if (deps.role === "trace") return; // the recorder itself — never nudge.
+      if (deps.role === "trace" || deps.name === "auditor") return;
+      // Auditor output is persisted through submit_audit_report and is
+      // deliberately user-gated. It neither record_trace's the review nor
+      // replies to PI, so the ordinary expert reminders would violate both
+      // contracts and manufacture a fallback notification.
 
       // #97: if THIS run ended in an error (provider 401 / retry exhausted /
       // mid-stream failure), bail entirely. A followUp here would just re-hit the

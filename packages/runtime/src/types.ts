@@ -5,7 +5,7 @@
  * only runtime-internal shapes (the Pi-SDK-facing agent abstraction, config,
  * dependency bundles) that are NOT part of the wire contract.
  */
-import type { AgUiEvent, AgentState, TraceGraph } from "@brainpilot/protocol";
+import type { AgUiEvent, AgentState, TraceGraph, TraceGraphV2 } from "@brainpilot/protocol";
 
 /** Agent role — drives tool access control (§9) and hook behavior (§8). */
 export type AgentRole = "principal" | "expert" | "trace";
@@ -171,6 +171,8 @@ export type AgentSessionFactory = (params: {
   allowedToolNames: string[];
   /** System prompt for the agent. */
   systemPrompt: string;
+  /** Leaf child sessions use submit_result and must not receive persistent-expert reply/trace reminders. */
+  suppressCoordinationHooks?: boolean;
   /**
    * Explicit skill directories to load through Pi's native skill pipeline
    * (`additionalSkillPaths`). Host-global auto-discovery stays disabled
@@ -216,6 +218,13 @@ export type AgentSessionFactory = (params: {
    * roles and by the mock factory.
    */
   renderAgentStatus?: () => string;
+  /**
+   * Principal-only deterministic TraceGraphV2 projection injected ephemerally
+   * before every provider call. Omitted for every other role.
+   */
+  getGotView?: () => TraceGraphV2;
+  gotViewMaxTokens?: number;
+  onGotViewInjected?: (info: { revision: number; estimatedTokens: number }) => void;
   /**
    * Per-session LLM provider resolved from providers.json. When omitted, the
    * factory falls back to Pi's env-based default (Docker/static compat).

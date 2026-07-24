@@ -284,8 +284,10 @@ export type CustomEvent = z.infer<typeof CustomEventSchema>;
  * - `session_state` — authoritative live agent/run snapshot (#70).
  * - `session_title` — title update.
  * - `session_heartbeat` — liveness timestamp.
- * - `trace_node` — a Graph-of-Trace node was created/updated (#79); `value` is
+ * - `trace_node` — transitional V1 Graph-of-Trace node projection; `value` is
  *   `{ op: "created" | "updated", node: TraceNode }`.
+ * - `trace_delta` — canonical TraceGraphV2 revision update. Clients accept
+ *   both during the V1→V2 rollout.
  * - `compaction` — Pi SDK auto/manual context compaction lifecycle. `value` is
  *   `CompactionStartValue | CompactionEndValue`. Emitted verbatim from the
  *   Pi `compaction_start` / `compaction_end` events (mas-agent.ts) so clients
@@ -297,9 +299,15 @@ export const CUSTOM_EVENT = {
   SESSION_TITLE: "session_title",
   SESSION_HEARTBEAT: "session_heartbeat",
   TRACE_NODE: "trace_node",
+  /** Canonical typed TraceGraphV2 delta; emitted alongside TRACE_NODE for now. */
+  TRACE_DELTA: "trace_delta",
+  /** Ephemeral Principal GoT-view injection metrics (revision/token estimate). */
+  GOT_VIEW: "got_view",
   COMPACTION: "compaction",
   /** Auditable, content-free domain tool / skill usage edge. */
   DOMAIN_RESOURCE_USAGE: "domain_resource_usage",
+  /** Lifecycle snapshot for one context-isolated child session. */
+  SUBAGENT_STATE: "subagent_state",
 } as const;
 
 /**

@@ -88,6 +88,59 @@ describe("api.sessions.list — unwraps { sessions } and tolerates shape", () =>
   });
 });
 
+describe("trace checkpoint API", () => {
+  it("posts an accept/reject decision to the V2 dependency endpoint", async () => {
+    fetchMock.mockResolvedValueOnce(makeResponse({
+      contentType: "application/json",
+      json: { id: "dep/1", prerequisiteId: "a", dependentId: "b", origin: "user", confidence: "high", state: "active", evidence: [] },
+    }));
+    const result = await api.sessions.decideTraceDependency("s1", "dep/1", "accept", "reviewed");
+    expect(result).toMatchObject({ id: "dep/1", state: "active" });
+    expect(String(fetchMock.mock.calls[0][0])).toContain("dependencies/dep%2F1/decision");
+    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ decision: "accept", reason: "reviewed" });
+  });
+
+  it("loads checkpoint details and encodes node ids", async () => {
+    fetchMock.mockResolvedValueOnce(makeResponse({
+      contentType: "application/json",
+      json: { checkpoints: [{ checkpoint: { id: "c1" }, files: [], skipped: [] }] },
+    }));
+    const result = await api.sessions.getTraceNodeCheckpoints("s1", "node/one");
+    expect(result).toHaveLength(1);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("node%2Fone/checkpoints");
+  });
+
+  it("posts the preview state token when restoring", async () => {
+    fetchMock.mockResolvedValueOnce(makeResponse({
+      contentType: "application/json",
+      json: { restoredCheckpointId: "c1", recoveryCheckpointId: "r1", auditNodeId: "n2" },
+    }));
+    await api.sessions.restoreTraceCheckpoint("s1", "c1", "token-1");
+    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ stateToken: "token-1" });
+  });
+
+  it("loads and executes node-level causal rollback", async () => {
+    fetchMock
+      .mockResolvedValueOnce(makeResponse({ contentType: "application/json", json: {
+        nodeId: "a", stateToken: "causal-token", affectedNodeIds: ["b"], affectedCheckpointIds: ["cp-b"], files: [], skipped: [], conflicts: [],
+      } }))
+      .mockResolvedValueOnce(makeResponse({ contentType: "application/json", json: {
+        nodeId: "a", affectedNodeIds: ["b"], recoveryCheckpointId: "recovery", auditNodeId: "audit",
+      } }));
+    const preview = await api.sessions.getTraceCausalRollbackPreview("s1", "a/one");
+    expect(preview.affectedNodeIds).toEqual(["b"]);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("a%2Fone/rollback-preview");
+    await api.sessions.rollbackTraceNode("s1", "a/one", preview.stateToken);
+    const init = fetchMock.mock.calls[1][1] as RequestInit;
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ stateToken: "causal-token" });
+  });
+});
+
 describe("api.sessions.create — unwraps the { id, session } envelope (#96)", () => {
   it("reads the real title from the runtime's { id, session } envelope", async () => {
     // The runtime's POST /sessions returns `{ id, session }` (server.ts), unlike
@@ -232,6 +285,15 @@ describe("api.sessions.interrupt — hits the interrupt route, not /messages (#9
     await api.sessions.interrupt("abc");
     const url = String(fetchMock.mock.calls[0]![0]);
     expect(url.endsWith("/messages")).toBe(false);
+  });
+
+  it("sends a child id for a targeted subagent interrupt", async () => {
+    fetchMock.mockResolvedValueOnce(
+      makeResponse({ contentType: "application/json", json: { interrupted: true } }),
+    );
+    await api.sessions.interrupt("s1", "child-123");
+    const [, init] = fetchMock.mock.calls[0]!;
+    expect(JSON.parse(String((init as RequestInit).body))).toEqual({ agent: "child-123" });
   });
 });
 

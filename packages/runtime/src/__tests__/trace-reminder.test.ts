@@ -124,6 +124,10 @@ describe("trace-reminder: trace + reply (意图一/二) still work", () => {
   it("trace agent is never nudged", () => {
     expect(runOnce("trace", ["read"]).kinds).toEqual([]);
   });
+
+  it("the user-gated Auditor is never nudged to trace or reply to PI", () => {
+    expect(runOnce("expert", ["submit_audit_report"], { name: "auditor" }).kinds).toEqual([]);
+  });
 });
 
 describe("trace-reminder: error short-circuit (#97)", () => {

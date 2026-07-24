@@ -156,6 +156,21 @@ export class MockAgentSession implements IAgentSession {
       }
     }
 
+    // Isolated leaf sessions have one mandatory delivery channel. Auto-submit
+    // in mock mode so demos/tests exercise the real subagent lifecycle without
+    // requiring a provider to decide to call the tool.
+    if (!m && !this.aborted) {
+      const submit = this.toolMap.get("submit_result");
+      if (submit) {
+        await submit.execute({
+          summary: script,
+          findings: [`mock result from ${this.cfg.agentName}`],
+          artifacts: [],
+          caveats: [],
+        });
+      }
+    }
+
     this.emit({ type: "turn_end" });
     this.emit({ type: "agent_end", messages: [], willRetry: false });
   }

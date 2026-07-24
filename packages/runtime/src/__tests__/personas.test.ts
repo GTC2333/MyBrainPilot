@@ -87,21 +87,21 @@ describe("personas", () => {
   });
 
   it("expert personas carry the send_message-back contract", () => {
-    for (const name of ["librarian", "engineer", "experimentalist", "writer", "auditor"]) {
+    for (const name of ["librarian", "engineer", "experimentalist", "writer"]) {
       expect(PERSONAS[name], name).toContain('send_message(to="principal"');
     }
+    expect(PERSONAS.auditor).not.toContain('send_message(to="principal"');
+    expect(PERSONAS.auditor).toContain("submit_audit_report");
   });
 
-  it("principal persona requires a pre-delivery audit for hard claims", () => {
+  it("principal persona treats audit as asynchronous and user-gated", () => {
     const p = PERSONAS.principal!;
-    expect(p).toContain("Pre-delivery audit");
-    expect(p).toContain("MUST");
+    expect(p).toContain("Optional independent audit");
+    expect(p).toContain("asynchronous");
     expect(p).toContain("auditor");
-    expect(p).toContain("expert deliverable");
     expect(p).toContain("original user need");
+    expect(p).toContain("get_audit_report");
     expect(p).toContain("Do NOT personally perform fabrication/reliability audit");
-    // The exemption clause keeps the audit out of pure conversational turns.
-    expect(p.toLowerCase()).toContain("exemption");
   });
 
   it("principal audit gate covers analysis/modelling validity risks", () => {
@@ -142,9 +142,9 @@ describe("personas", () => {
     // Bash is filesystem-inspection only
     expect(a).toContain("filesystem inspection");
     expect(a).toContain("grep");
-    // Audit report path discipline
-    expect(a).toContain(".audit/");
-    expect(a).toContain("ISO8601");
+    // Audit reports are stored by the Host and gated by the user.
+    expect(a).toContain("submit_audit_report");
+    expect(a).toContain("Never notify PI directly");
     // Followup limit (2 different agents) — robust to whitespace/newline.
     expect(a.toLowerCase()).toMatch(/two different\s+agents/);
     // And the explicit "2 different agents" cap line.

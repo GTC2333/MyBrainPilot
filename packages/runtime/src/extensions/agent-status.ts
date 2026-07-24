@@ -41,6 +41,7 @@ export interface AgentStatusLine {
 const TAG_OPEN = "<internal_agent_status>";
 const TAG_CLOSE = "</internal_agent_status>";
 const LEGACY_TAG_OPEN = "<agent_status>";
+const GOT_VIEW_OPEN = "<got_view";
 
 /**
  * Build the team-status block as an internal coordination hint. The wording
@@ -161,7 +162,16 @@ export function makeAgentStatusExt(deps: AgentStatusDeps): (pi: PiExtensionApi) 
         return removedSome ? { messages: stripped } : undefined;
       }
 
-      stripped.push({ role: "user", content: [{ type: "text", text: block }] });
+      const statusMessage = { role: "user", content: [{ type: "text", text: block }] };
+      // GoT is registered before this more-volatile extension and must remain
+      // the exact tail message seen by the model. Insert live agent status just
+      // before it instead of appending after it.
+      const tail = stripped.at(-1);
+      const tailIsGotView = tail?.role === "user" && tail.content.some(
+        (part) => part.type === "text" && (part.text ?? "").startsWith(GOT_VIEW_OPEN),
+      );
+      if (tailIsGotView) stripped.splice(Math.max(0, stripped.length - 1), 0, statusMessage);
+      else stripped.push(statusMessage);
       return { messages: stripped };
     });
   };

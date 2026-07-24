@@ -10,7 +10,7 @@ set -euo pipefail
 [ -n "${APT_MIRROR:-}" ] && sed -i "s|http://deb.debian.org|$APT_MIRROR|g" \
   /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null || true
 apt-get update && apt-get install -y --no-install-recommends \
-  python3 python3-pip python3-venv curl ca-certificates
+  python3 python3-pip python3-venv curl ca-certificates git
 rm -rf /var/lib/apt/lists/*
 
 # pip 源：PIP_INDEX_URL 注入则固化 /etc/pip.conf，否则用 pip 官方默认

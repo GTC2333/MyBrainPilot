@@ -28,10 +28,22 @@ function deps(name: string): ToolDeps {
   };
 }
 
+const TRACE_V2_TOOLS = [
+  "create_trace_node",
+  "get_trace_graph",
+  "get_trace_neighborhood",
+  "get_trace_node",
+  "search_trace",
+  "update_trace_node",
+].sort();
+
 describe("tool access control (§9)", () => {
   it("principal gets comms + record_trace, not graph mutation tools", () => {
     const names = systemToolNamesForRole("principal", "principal");
-    expect(names).toEqual(expect.arrayContaining(["send_message", "create_agent", "destroy_agent", "record_trace"]));
+    expect(names).toEqual(expect.arrayContaining([
+      "send_message", "create_agent", "destroy_agent", "record_trace",
+      "get_trace_node", "get_trace_neighborhood", "search_trace",
+    ]));
     expect(names).not.toContain("create_trace_node");
     expect(names).not.toContain("get_trace_graph");
   });
@@ -44,9 +56,7 @@ describe("tool access control (§9)", () => {
 
   it("trace agent gets ONLY graph tools", () => {
     const names = systemToolNamesForRole("trace", "trace");
-    expect(names.sort()).toEqual(
-      ["add_trace_relation", "create_trace_node", "get_trace_graph", "update_trace_node"].sort(),
-    );
+    expect(names.sort()).toEqual(TRACE_V2_TOOLS);
     expect(names).not.toContain("send_message");
     expect(names).not.toContain("create_agent");
   });
@@ -57,6 +67,11 @@ describe("tool access control (§9)", () => {
       [
         "record_trace",
         "send_message",
+        "spawn_subagent",
+        "wait_subagent",
+        "get_subagent",
+        "cancel_subagent",
+        "list_subagent_profiles",
         "skill_search",
         "get_domain_knowledge_local",
         "search_papers_local",
@@ -78,9 +93,32 @@ describe("tool access control (§9)", () => {
   it("resolves the actual SystemTool objects for a role (filtered)", () => {
     const tools = systemToolsForRole("trace", "trace", deps("trace"));
     const toolNames = tools.map((t) => t.name).sort();
-    expect(toolNames).toEqual(
-      ["add_trace_relation", "create_trace_node", "get_trace_graph", "update_trace_node"].sort(),
-    );
+    expect(toolNames).toEqual(TRACE_V2_TOOLS);
+  });
+
+  it("lets an authorized expert discover deployment subagent profiles", async () => {
+    const d = deps("engineer");
+    d.spawnSubagents = async () => [];
+    d.listSubagentProfiles = async () => [{
+      name: "repo-scout", description: "maps code", builtinTools: ["read", "grep"], systemTools: [], mcp: false,
+    }];
+    const tool = systemToolsForRole("expert", "engineer", d).find((item) => item.name === "list_subagent_profiles")!;
+    const result = await tool.execute({});
+    expect(result.content[0]!.text).toContain("repo-scout");
+  });
+
+  it("gives Principal bounded detail readers but never the full graph", async () => {
+    const d = deps("principal");
+    const node = d.trace.createNode({ title: "large report", summary: "x".repeat(20_000) });
+    const tools = systemToolsForRole("principal", "principal", d);
+    expect(tools.map((tool) => tool.name)).toEqual(expect.arrayContaining([
+      "get_trace_node", "get_trace_neighborhood", "search_trace",
+    ]));
+    expect(tools.map((tool) => tool.name)).not.toContain("get_trace_graph");
+    const read = tools.find((tool) => tool.name === "get_trace_node")!;
+    const result = await read.execute({ node_id: node.id });
+    const text = result.content.map((item) => item.text).join("");
+    expect(Math.ceil(text.length / 3.5)).toBeLessThanOrEqual(1500);
   });
 
   it("builtin tool allowlist differs by role", () => {
@@ -119,31 +157,69 @@ describe("tool access control (§9)", () => {
     );
   });
 
-  it("auditor gets send_message + record_trace + skill_search + local KB tools, but NO trace-graph access", () => {
+  it("auditor gets bounded Trace readers and review-only mutation access", () => {
     const names = systemToolNamesForRole("expert", "auditor");
     expect(names.sort()).toEqual(
       [
-        "record_trace",
         "send_message",
+        "get_trace_node",
+        "get_trace_neighborhood",
+        "search_trace",
+        "get_trace_diff",
+        "edit_trace_review",
+        "submit_audit_report",
+        "spawn_subagent",
+        "wait_subagent",
+        "get_subagent",
+        "cancel_subagent",
+        "list_subagent_profiles",
         "skill_search",
         "get_domain_knowledge_local",
         "search_papers_local",
       ].sort(),
     );
-    // Audit evidence is restricted to the workspace — no graph reads, no
-    // create/destroy, no graph mutation.
+    expect(names).not.toContain("record_trace");
     expect(names).not.toContain("get_trace_graph");
     expect(names).not.toContain("create_trace_node");
     expect(names).not.toContain("create_agent");
     expect(names).not.toContain("destroy_agent");
   });
 
-  it("auditor builtins include read+grep+bash+write but NOT edit", () => {
+  it("auditor builtins are read-only and reports use a system tool", () => {
     const a = builtinToolNamesForRole("expert", "auditor");
-    // Read-only inspection + write for its own audit report.
-    expect(a).toEqual(expect.arrayContaining(["read", "grep", "find", "glob", "bash", "write"]));
-    // Must NOT be able to modify other agents' artefacts.
+    expect(a).toEqual(expect.arrayContaining(["read", "grep", "find", "glob", "bash"]));
+    expect(a).not.toContain("write");
     expect(a).not.toContain("edit");
+  });
+
+  it("binds Auditor review targets in the Host and stores reports without messaging PI", async () => {
+    const d = deps("auditor");
+    const node = d.trace.createNode({ title: "Conclusion", confidence: "medium", confidenceReason: "One result file." });
+    const target = d.trace.listPendingAuditTargets()[0]!;
+    d.currentTraceAuditTarget = () => target;
+    const tools = new Map(systemToolsForRole("expert", "auditor", d).map((tool) => [tool.name, tool]));
+
+    expect((await tools.get("edit_trace_review")!.execute({ conclusion: "approve", reason: "The record and checkpoint agree." })).isError)
+      .not.toBe(true);
+    expect(d.trace.getNodeV2(node.id)?.reviewConclusion).toBe("approved");
+    await tools.get("submit_audit_report")!.execute({ risk: "low", summary: "Evidence is consistent.", report: "# Audit\nEvidence is consistent." });
+    expect(d.trace.getAuditReports()).toContainEqual(expect.objectContaining({ kind: "trace", target: { nodeId: node.id } }));
+
+    const blocked = await tools.get("send_message")!.execute({ to: "principal", content: "automatic report" });
+    expect(blocked.isError).toBe(true);
+    expect(d.mailbox.count("principal")).toBe(0);
+  });
+
+  it("requires confidence and a reason on every Trace create/update", async () => {
+    const d = deps("trace");
+    const tools = new Map(systemToolsForRole("trace", "trace", d).map((tool) => [tool.name, tool]));
+    expect((await tools.get("create_trace_node")!.execute({ title: "Missing confidence" })).isError).toBe(true);
+    const created = await tools.get("create_trace_node")!.execute({ title: "Ablation", confidence: "medium", confidence_reason: "One complete seed." });
+    expect(created.isError).not.toBe(true);
+    const node = d.trace.getGraphV2().nodes[0]!;
+    expect((await tools.get("update_trace_node")!.execute({ node_id: node.id, summary: "updated" })).isError).toBe(true);
+    expect((await tools.get("update_trace_node")!.execute({ node_id: node.id, summary: "updated", confidence: "high", confidence_reason: "Three complete seeds." })).isError).not.toBe(true);
+    expect(d.trace.getNodeV2(node.id)).toMatchObject({ confidence: "high", confidenceReason: "Three complete seeds." });
   });
 });
 
@@ -195,7 +271,11 @@ describe("tool toggles", () => {
       "ask_user",
       "create_agent",
       "destroy_agent",
+      "get_audit_report",
+      "get_trace_neighborhood",
+      "get_trace_node",
       "record_trace",
+      "search_trace",
       "send_message",
     ].sort());
   });
@@ -207,12 +287,7 @@ describe("tool toggles", () => {
       search_papers_local: false,
     };
     const names = systemToolsForRole("trace", "trace", deps("trace"), off).map((t) => t.name).sort();
-    expect(names).toEqual([
-      "add_trace_relation",
-      "create_trace_node",
-      "get_trace_graph",
-      "update_trace_node",
-    ].sort());
+    expect(names).toEqual(TRACE_V2_TOOLS);
   });
 
   it("undefined field falls back to enabled (partial patch semantics)", () => {

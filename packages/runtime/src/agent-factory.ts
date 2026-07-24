@@ -18,6 +18,7 @@ import type { AgentSessionFactory, IAgentSession, PiAgentEvent, PromptOptions, S
 import { MockAgentSession } from "./mock-agent.js";
 import { resolveGatewayModel, resolveSessionModel, type PiProviderSdk } from "./pi-provider.js";
 import { makeTraceReminderExt } from "./extensions/trace-reminder.js";
+import { makeGotViewExt } from "./extensions/got-view.js";
 import { makeAgentStatusExt } from "./extensions/agent-status.js";
 import { makeRouterSkillGuardExt } from "./extensions/router-skill-guard.js";
 import { makeManagedPathGuardExt } from "./extensions/managed-path-guard.js";
@@ -75,15 +76,26 @@ export const realAgentFactory: AgentSessionFactory = async (params) => {
   // closure state is naturally per-agent). Only the real factory loads it — the
   // mock factory has no Pi event loop, so behavioural hooks are verified in real
   // mode (design §7 / T2).
-  const traceReminder = makeTraceReminderExt({
-    role: params.role,
-    name: params.agentName,
-    onUnreplied: params.onUnreplied ?? (() => {}),
-  });
   // #97: inject a fresh team-status block at the top of every turn, but only for
   // the agent the host supplied a renderer for (the principal). The `context`
   // hook recomputes per turn and the rewrite is ephemeral (never persisted).
-  const extensionFactories: unknown[] = [traceReminder];
+  const extensionFactories: unknown[] = [];
+  if (!params.suppressCoordinationHooks) {
+    extensionFactories.push(makeTraceReminderExt({
+      role: params.role,
+      name: params.agentName,
+      onUnreplied: params.onUnreplied ?? (() => {}),
+    }));
+  }
+  // Register before the volatile status extension. The status extension keeps
+  // a got_view tail in place while it refreshes its own live coordination hint.
+  if (params.getGotView) {
+    extensionFactories.push(makeGotViewExt({
+      getGraph: params.getGotView,
+      maxTokens: params.gotViewMaxTokens,
+      onInjected: params.onGotViewInjected,
+    }));
+  }
   if (params.renderAgentStatus) {
     extensionFactories.push(makeAgentStatusExt({ renderStatus: params.renderAgentStatus }));
   }

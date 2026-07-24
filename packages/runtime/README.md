@@ -14,10 +14,34 @@ byte-passthrough) and, in hosted deployments, by the platform layer.
 - `SessionManager` — session lifecycle, agent registry, **state authority**
   (`status = idle | running | error | stopped`), `metrics()`.
 - `MasAgent` — per-agent wrapper over a Pi `AgentSession`; emits AG-UI events.
+- `SubagentManager` — isolated, bounded leaf sessions created by persistent experts.
 - System tools + access control, the external-MCP bridge, Graph-of-Trace.
 - The Hono server (`./server`) with the SSE event stream.
 
 All wire types come from `@brainpilot/protocol` (the zod SSOT).
+
+## Isolated subagents
+
+Librarian, Engineer, Experimentalist, Writer, and Auditor can use
+`spawn_subagent` with their allowed built-in profiles. A batch contains 1–4
+leaf workers. The compatible default waits for all structured `submit_result`
+payloads; `wait: false` returns child ids immediately. Experts can continue
+working, inspect them with `get_subagent`, join them with `wait_subagent`, or
+stop owned children with `cancel_subagent`. `list_subagent_profiles` returns the
+built-in and deployment-defined profiles authorized for the calling expert.
+Child histories and scratch files live under
+`.bp/<sessionId>/subagents/<childId>/`; declared artifacts are published to
+`workspaces/<sessionId>/subagent-results/<childId>/`.
+
+Official profiles are `literature-scout`, `evidence-extractor`, `code-runner`,
+`method-reviewer`, `repo-scout`, `api-librarian`, and `code-reviewer`.
+Deployment overrides and complete custom profiles live at
+`bp_template/subagents/<profile>/prompt.md` and `profile.json`. Custom profiles
+use kebab-case names and strict version-1 configs; parent roles and tools remain
+allowlisted. Bounds are configurable with `BP_SUBAGENT_MAX_CONCURRENCY`
+(default 4), `BP_SUBAGENT_TIMEOUT_MS` (default 600000), and
+`BP_SUBAGENT_COPY_MAX_BYTES` (default 256 MiB). Reference inputs are read-only
+by tool policy; this v1 behavior isolation is not an OS sandbox for hostile bash.
 
 ## Persistent storage contract
 
@@ -40,9 +64,9 @@ multi-hour research run is never killed by a timer. Liveness is
 
 **Guarantees:**
 
-1. **No per-turn / per-prompt hard timeout.** There is no `120s`-style cap; the
-   TS runtime has no turn cap at all. (The only `timeout` in this package is the
-   provider connectivity **probe**, unrelated to agent turns.)
+1. **No hard timeout for persistent expert turns.** There is no `120s`-style
+   cap on Principal or specialist turns. Isolated leaf subagents are the one
+   deliberate exception: they use the bounded timeout documented above.
 2. **A turn ends only on a real terminal condition** — the agent finishes the
    run, the run errors, or it is **explicitly aborted** via
    `SessionManager.interrupt(sessionId, agentName?)` (user stop) or

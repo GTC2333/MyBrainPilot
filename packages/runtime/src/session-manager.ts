@@ -15,11 +15,13 @@ import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
 import { join, resolve, sep, dirname } from "node:path";
 import { randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   CUSTOM_EVENT,
   type AgUiEvent,
   type AgentStats,
   type AgentStatus,
+  type AuditReport,
   type DomainResources,
   type FileContent,
   type FileEntry,
@@ -29,10 +31,17 @@ import {
   type SessionTokenUsage,
   type TokenUsage,
   type TraceGraph,
+  type TraceNodeRecord,
+  type TraceCausalRollbackPreview,
+  type TraceCausalRollbackResult,
+  type TraceCheckpointDetail,
+  type TraceRestorePreview,
+  type TraceRestoreResult,
 } from "@brainpilot/protocol";
 import { EventBus } from "./event-bus.js";
 import { Mailbox, type MailboxMessage } from "./mailbox.js";
-import { GraphOfTrace } from "./trace.js";
+import { GraphOfTrace, type TraceAuditTarget } from "./trace.js";
+import { WorkspaceCheckpointStore } from "./workspace-checkpoints.js";
 import { MasAgent, addUsage, emptyTokenUsage } from "./mas-agent.js";
 import {
   addStatsDelta,
@@ -41,7 +50,7 @@ import {
   emptySessionStats,
   recomputeSessionTotal,
 } from "./usage-stats.js";
-import { systemToolsForRole, builtinToolNamesForRole, type ToolDeps } from "./tools/system-tools.js";
+import { allSystemTools, systemToolsForRole, builtinToolNamesForRole, type ToolDeps } from "./tools/system-tools.js";
 import { ev } from "./events.js";
 import { selectFactory, isMockMode } from "./agent-factory.js";
 import {
@@ -51,6 +60,7 @@ import {
   withSharedRootDirective,
 } from "./personas.js";
 import { renderAgentStatusBlock, collectAgentStatusLines } from "./extensions/agent-status.js";
+import { isPrincipalGotViewEnabled, resolveGotViewMaxTokens } from "./extensions/got-view.js";
 import { McpBridge, loadMcpServersConfig } from "./mcp-bridge.js";
 import { loadToolToggles, isToolEnabled, type ToolToggles } from "./tool-toggles.js";
 import { materializeSkills } from "./materialize-skills.js";
@@ -62,6 +72,8 @@ import {
   resolveLegacyPersistentUserId,
 } from "./persistent-layout.js";
 import type { AgentRole, AgentSessionFactory, EventListener, SystemTool, SystemToolResult } from "./types.js";
+import { SubagentManager } from "./subagent-manager.js";
+import { allowedSubagentProfiles, SUBAGENT_FORBIDDEN_TOOL_NAMES, type SubagentProfile } from "./subagent-profiles.js";
 import {
   toolTogglesForDomainResources,
   withoutDomainResourceInstructions,
@@ -231,6 +243,15 @@ interface SessionEntry {
   bus: EventBus;
   mailbox: Mailbox;
   trace: GraphOfTrace;
+  checkpoints: WorkspaceCheckpointStore;
+  subagents: SubagentManager;
+  workspaceOperationActive: boolean;
+  /** Host-bound source record for the Trace Agent's current single-message turn. */
+  currentTraceRecord?: TraceNodeRecord;
+  /** Host-bound target for the single Auditor review currently executing. */
+  currentTraceAuditTarget?: TraceAuditTarget;
+  /** Coalesces background audit jobs without adding another persisted queue. */
+  traceAuditQueued: Set<string>;
   agents: Map<string, MasAgent>;
   /** agent name → task description (for AgentStatus.task). */
   tasks: Map<string, string>;
@@ -271,6 +292,8 @@ interface SessionEntry {
    * fan-in of a busy run would otherwise churn disk.
    */
   stats: SessionStats;
+  /** Ephemeral observability for deterministic Principal GoT context injection. */
+  gotView: { revision: number; estimatedTokens: number; injections: number };
 }
 
 export interface SessionManagerOptions {
@@ -314,6 +337,10 @@ export interface SessionManagerOptions {
    * Env override: BP_MAX_TOOL_RESULT_TOKENS.
    */
   maxToolResultTokens?: number;
+  /** Principal GoT-view budget; defaults to BP_GOT_VIEW_MAX_TOKENS / 800. */
+  gotViewMaxTokens?: number;
+  /** Test/deployment override for BP_GOT_PRINCIPAL_VIEW=0. */
+  principalGotView?: boolean;
   /**
    * #167: max concurrent provider calls per session (throttle to avoid
    * self-inflicted 429s on a wide multi-agent fan-out). Default 4; env override
@@ -454,6 +481,9 @@ export class SessionManager {
 
   // Tool result truncation (issue #80). 0 = disabled.
   private readonly maxToolResultTokens: number;
+  /** Deterministic Principal graph projection configuration. */
+  private readonly gotViewMaxTokens: number;
+  private readonly principalGotViewEnabled: boolean;
 
   // #167: per-session cap on concurrent provider calls. Each agent's delivery
   // loop is already serial, but distinct experts run independently, so a wide
@@ -463,6 +493,8 @@ export class SessionManager {
   // (intended range ~2–6 for shared/rate-limited gateways).
   private readonly maxConcurrentAgents: number;
   private readonly providerSlots = new Map<string, ProviderSemaphore>();
+  /** Propagates a provider lease through Pi tool execution so one child can borrow it. */
+  private readonly providerLease = new AsyncLocalStorage<{ sessionId: string; childLane: ProviderSemaphore }>();
 
   // #256: max upload size in bytes (base64 + raw-stream paths). Configurable
   // via BP_UPLOAD_MAX_BYTES / opts; default 1 GiB.
@@ -505,6 +537,8 @@ export class SessionManager {
         }
         return 64000;
       })();
+    this.gotViewMaxTokens = opts.gotViewMaxTokens ?? resolveGotViewMaxTokens();
+    this.principalGotViewEnabled = opts.principalGotView ?? isPrincipalGotViewEnabled();
 
     // Skills are loaded by Pi from this dir (default <dataRoot>/bp_template/skills).
     this.skillsDir = opts.skillsDir ?? join(this.dataRoot, "bp_template", "skills");
@@ -854,6 +888,9 @@ export class SessionManager {
     await this.ensureLayoutForPath(rel);
     const { abs, prefix } = this.resolveManagedPath(sid, rel);
     this.assertWritable(prefix, rel); // #261: the shared root is read-only
+    if (prefix === "/workspace" && this.sessions.get(sid)?.workspaceOperationActive) {
+      throw new Error("workspace restore is in progress");
+    }
     try {
       await rm(abs, { recursive: true });
       return true;
@@ -902,6 +939,9 @@ export class SessionManager {
     await this.ensureLayoutForPath(rel);
     const { abs, root, prefix } = this.resolveManagedPath(sid, rel);
     this.assertWritable(prefix, rel); // #261: the shared root is read-only
+    if (prefix === "/workspace" && this.sessions.get(sid)?.workspaceOperationActive) {
+      throw new Error("workspace restore is in progress");
+    }
     await mkdir(dirname(abs), { recursive: true });
     await writeFile(abs, buf);
     return { path: this.relManagedPath(abs, root, prefix), size: buf.byteLength };
@@ -931,6 +971,9 @@ export class SessionManager {
     await this.ensureLayoutForPath(rel);
     const { abs, root, prefix } = this.resolveManagedPath(sid, rel);
     this.assertWritable(prefix, rel); // #261: the shared root is read-only
+    if (prefix === "/workspace" && this.sessions.get(sid)?.workspaceOperationActive) {
+      throw new Error("workspace restore is in progress");
+    }
     await mkdir(dirname(abs), { recursive: true });
 
     // Normalize either stream flavor to a Node Readable.
@@ -1180,9 +1223,49 @@ export class SessionManager {
       (op, node) => {
         bus.emit(ev.custom({ sessionId: id }, CUSTOM_EVENT.TRACE_NODE, { op, node }));
       },
+      (delta) => {
+        // Transitional wire contract: older reducers receive trace_node while
+        // V2-aware clients can atomically replace/merge a typed revision.
+        bus.emit(ev.custom({ sessionId: id }, CUSTOM_EVENT.TRACE_DELTA, delta));
+      },
     );
+    const checkpoints = new WorkspaceCheckpointStore(id, this.workspaceDir(id), persistBase ?? join(this.dataRoot, ".bp", id));
+    let entry!: SessionEntry;
+    const subagents = new SubagentManager({
+      sessionId: id,
+      dataRoot: this.dataRoot,
+      stateDir: persistBase ?? join(this.dataRoot, ".bp", id),
+      workspaceDir: this.workspaceDir(id),
+      persistentDir: this.persistentDir(),
+      sharedDir: this.sharedDir,
+      persist: this.persist,
+      bus,
+      createChildSession: (args) => this.createSubagentSession(entry, args),
+      runWithProviderCapacity: (fn, borrowParent) => this.withProviderSlot(id, fn, borrowParent),
+      onUsage: (childId, usage) => {
+        entry.tokenUsage.byAgent[childId] = usage;
+        entry.tokenUsage.total = sumAgentUsage(entry.tokenUsage.byAgent);
+        const stats = emptyAgentStats();
+        stats.tokens = { ...usage };
+        entry.stats.byAgent[childId] = stats;
+        recomputeSessionTotal(entry.stats);
+        void this.writeUsage(entry);
+        void this.writeStats(entry);
+      },
+      onRunFinished: ({ childId, status, usage, startedAt, finishedAt }) => {
+        const delta = emptyAgentStats();
+        delta.tokens = { ...usage };
+        entry.stats.byRun.push({ runId: childId, agentName: childId, startedAt, finishedAt, status, delta });
+        void this.writeStats(entry);
+      },
+      onChanged: () => {
+        if (!entry) return;
+        this.touch(entry);
+        this.emitSessionState(entry);
+      },
+    });
 
-    const entry: SessionEntry = {
+    entry = {
       id,
       title: input.title ?? "Untitled session",
       createdAt,
@@ -1191,6 +1274,12 @@ export class SessionManager {
       bus,
       mailbox,
       trace,
+      checkpoints,
+      subagents,
+      workspaceOperationActive: false,
+      currentTraceRecord: undefined,
+      currentTraceAuditTarget: undefined,
+      traceAuditQueued: new Set(),
       agents: new Map(),
       tasks: new Map(),
       deliveryErrors: new Map(),
@@ -1202,6 +1291,7 @@ export class SessionManager {
       domainResources,
       tokenUsage: { total: emptyTokenUsage(), byAgent: {} },
       stats: emptySessionStats(id),
+      gotView: { revision: 0, estimatedTokens: 0, injections: 0 },
     };
     this.sessions.set(id, entry);
     if (!_restore) {
@@ -1239,6 +1329,7 @@ export class SessionManager {
       // rehydrate their token counts.
       await this.loadStats(entry);
     }
+    await subagents.restore();
     return this.toSession(entry);
   }
 
@@ -1325,6 +1416,7 @@ export class SessionManager {
     const e = this.sessions.get(id);
     if (!e) return false;
     for (const a of e.agents.values()) a.stop();
+    await e.subagents.dispose();
     e.bus.clear();
     this.sessions.delete(id);
     this.providerSlots.delete(id);
@@ -1344,6 +1436,8 @@ export class SessionManager {
       a.stop();
       killed++;
     }
+    killed += await e.subagents.cancelAll();
+    await e.subagents.flush();
     await e.bus.flush();
     await e.mailbox.flush();
     await e.trace.flush();
@@ -1368,6 +1462,12 @@ export class SessionManager {
   ): Promise<{ accepted: boolean; runId?: string; queued?: boolean }> {
     const entry = this.sessions.get(sessionId);
     if (!entry) throw new Error(`session not found: ${sessionId}`);
+    if (entry.workspaceOperationActive) {
+      entry.bus.emit(
+        ev.systemMessage(sessionId, "warning", "工作区正在恢复，请稍后再发送任务。", { recoverable: true }),
+      );
+      return { accepted: false };
+    }
     this.touch(entry);
     // §R-4: refuse new runs past the soft memory threshold. The HTTP `accepted`
     // flag alone isn't surfaced by the web, so also emit a system message.
@@ -1538,10 +1638,18 @@ export class SessionManager {
     const interruptEventId = `interrupt:${sessionId}:${entry.activeRunId ?? randomUUID()}`;
     // Abort every target and WAIT for each in-flight run to fully settle (#101)
     // — RUN_FINISHED emitted, status settled, provider stream fenced.
+    const directChild = agentName
+      ? entry.subagents.list().some((child) => child.id === agentName)
+      : false;
+    const childrenCancelled = agentName
+      ? directChild
+        ? Number(await entry.subagents.cancel(agentName, "Subagent interrupted by user."))
+        : await entry.subagents.cancelParent(agentName)
+      : await entry.subagents.cancelAll();
     await Promise.all(targets.map((a) => a!.abort()));
-    entry.runActive = false;
-    entry.activeRunId = null;
     if (wholeSession) {
+      entry.runActive = false;
+      entry.activeRunId = null;
       // Clear every inbox so a queued task_delegate cannot re-wake an agent
       // the user just stopped.
       await entry.mailbox.clearAll();
@@ -1557,7 +1665,7 @@ export class SessionManager {
       this.touch(entry);
       this.emitSessionState(entry);
     }
-    return targets.length > 0;
+    return targets.length > 0 || childrenCancelled > 0;
   }
 
   /** Test/diagnostic accessor: number of queued messages in `agent`'s inbox. */
@@ -1662,6 +1770,75 @@ export class SessionManager {
   }
 
   /** Ensure an agent exists (create or resurrect). */
+  private async createSubagentSession(
+    entry: SessionEntry,
+    args: {
+      childId: string;
+      parentAgent: string;
+      profile: SubagentProfile;
+      cwd: string;
+      historyPath: string;
+      submitTool: SystemTool;
+    },
+  ) {
+    const toolToggles = toolTogglesForDomainResources(entry.domainResources, await this.ensureToolToggles());
+    const childDeps: ToolDeps = {
+      sessionId: entry.id,
+      fromAgent: args.childId,
+      mailbox: entry.mailbox,
+      trace: entry.trace,
+      checkpoints: entry.checkpoints,
+      currentTraceRecord: () => entry.currentTraceRecord,
+      currentTraceAuditTarget: () => entry.currentTraceAuditTarget,
+      ensureAgent: async () => { throw new Error("leaf subagents cannot create or message agents"); },
+      destroyAgent: async () => { throw new Error("leaf subagents cannot destroy agents"); },
+      wakeAgent: () => {},
+      requestUserInput: async () => { throw new Error("leaf subagents cannot ask the user"); },
+      routerSkillsDir: this.routerSkillsDir,
+    };
+    const available = allSystemTools(childDeps, toolToggles);
+    const systemTools = args.profile.systemTools
+      .map((name) => available.get(name))
+      .filter((tool): tool is SystemTool => Boolean(tool));
+    systemTools.push(args.submitTool);
+    if (args.profile.mcp) {
+      systemTools.push(...(await this.ensureMcpTools()).filter((tool) => !SUBAGENT_FORBIDDEN_TOOL_NAMES.has(tool.name)));
+    }
+
+    let skillPaths: string[] | undefined;
+    if (entry.domainResources === "full") {
+      await this.ensureSkillsMaterialized();
+      skillPaths = [this.skillsDir];
+    }
+    const providerConfig = await resolveSessionProvider(this.dataRoot, {
+      providerId: entry.providerRef.providerId,
+      modelId: args.profile.modelId ?? entry.providerRef.modelId,
+    });
+    if (args.profile.modelId && providerConfig?.modelId !== args.profile.modelId) {
+      throw new Error(`subagent profile model is not available in this provider: ${args.profile.modelId}`);
+    }
+    return this.agentFactory({
+      sessionId: entry.id,
+      agentName: args.childId,
+      role: "expert",
+      historyPath: args.historyPath,
+      cwd: args.cwd,
+      systemTools,
+      allowedToolNames: [...args.profile.builtinTools, ...systemTools.map((tool) => tool.name)],
+      systemPrompt: withLanguageDirective(args.profile.prompt),
+      suppressCoordinationHooks: true,
+      skillPaths,
+      managedPathRoots: {
+        cwd: args.cwd,
+        // Child write/edit must not treat the user's persistent library as writable.
+        persistentDir: join(args.cwd, ".persistent-unavailable"),
+      },
+      blockRouterSkills: !isToolEnabled(toolToggles, "skill_search"),
+      routerSkillsDir: this.routerSkillsDir,
+      providerConfig,
+    });
+  }
+
   async ensureAgent(sessionId: string, name: string): Promise<MasAgent> {
     const entry = this.sessions.get(sessionId);
     if (!entry) throw new Error(`session not found: ${sessionId}`);
@@ -1674,6 +1851,9 @@ export class SessionManager {
       fromAgent: name,
       mailbox: entry.mailbox,
       trace: entry.trace,
+      checkpoints: entry.checkpoints,
+      currentTraceRecord: () => entry.currentTraceRecord,
+      currentTraceAuditTarget: () => entry.currentTraceAuditTarget,
       ensureAgent: async (target) => {
         await this.ensureAgent(sessionId, target);
       },
@@ -1683,6 +1863,36 @@ export class SessionManager {
       wakeAgent: (target) => this.wakeAgent(sessionId, target),
       requestUserInput: (req) => this.requestUserInput(entry, name, req),
       routerSkillsDir: this.routerSkillsDir,
+      spawnSubagents:
+        role === "expert"
+          ? ({ context, tasks }) => entry.subagents.runBatch({
+              parentAgent: name,
+              rootRunId: entry.activeRunId,
+              context,
+              tasks,
+            })
+          : undefined,
+      startSubagents:
+        role === "expert"
+          ? ({ context, tasks }) => entry.subagents.startBatch({
+              parentAgent: name,
+              rootRunId: entry.activeRunId,
+              context,
+              tasks,
+            })
+          : undefined,
+      waitSubagents: role === "expert" ? (childIds) => entry.subagents.waitFor(name, childIds) : undefined,
+      getSubagents: role === "expert" ? (childIds) => entry.subagents.listForParent(name, childIds) : undefined,
+      cancelSubagents: role === "expert" ? (childIds) => entry.subagents.cancelForParent(name, childIds) : undefined,
+      listSubagentProfiles: role === "expert" ? async () => (await allowedSubagentProfiles(this.dataRoot, name)).map((profile) => ({
+        name: profile.name,
+        description: profile.description,
+        builtinTools: profile.builtinTools,
+        systemTools: profile.systemTools,
+        mcp: profile.mcp,
+        ...(profile.modelId ? { modelId: profile.modelId } : {}),
+        ...(profile.timeoutMs ? { timeoutMs: profile.timeoutMs } : {}),
+      })) : undefined,
     };
     const toolToggles = toolTogglesForDomainResources(
       entry.domainResources,
@@ -1746,6 +1956,30 @@ export class SessionManager {
       // turn (it is the coordinator). Other roles run without it.
       renderAgentStatus:
         name === "principal" ? () => this.renderAgentStatus(entry) : undefined,
+      ...(name === "principal" && this.principalGotViewEnabled
+        ? {
+            getGotView: () => entry.trace.getGraphV2(),
+            gotViewMaxTokens: this.gotViewMaxTokens,
+            onGotViewInjected: (info: { revision: number; estimatedTokens: number }) => {
+              entry.gotView = {
+                revision: info.revision,
+                estimatedTokens: info.estimatedTokens,
+                injections: entry.gotView.injections + 1,
+              };
+              const usage = entry.tokenUsage.byAgent.principal ?? emptyTokenUsage();
+              // This event is observability only. The rendered view has no
+              // volatile timestamps; cacheRead/cacheWrite are already folded
+              // into TokenUsage and are repeated here for correlation.
+              entry.bus.emit(ev.custom({ sessionId: entry.id, agentName: "principal" }, CUSTOM_EVENT.GOT_VIEW, {
+                revision: info.revision,
+                estimatedTokens: info.estimatedTokens,
+                injections: entry.gotView.injections,
+                cacheRead: usage.cacheRead,
+                cacheWrite: usage.cacheWrite,
+              }));
+            },
+          }
+        : {}),
     });
 
     const agent = new MasAgent({
@@ -1857,8 +2091,25 @@ export class SessionManager {
    * concurrency cap. `agent.prompt` is error-isolated (never throws), so the
    * slot is always released. A cap of 0/negative disables throttling.
    */
-  private async withProviderSlot<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+  private async withProviderSlot<T>(
+    sessionId: string,
+    fn: () => Promise<T>,
+    borrowParent = false,
+  ): Promise<T> {
     if (this.maxConcurrentAgents <= 0) return fn();
+    // Pi executes custom tools inside the async chain of the owning prompt.
+    // Its provider request is paused while the tool runs, so one child may
+    // safely use that already-counted lease. Other fan-out children acquire
+    // ordinary slots and remain bounded by the same semaphore.
+    const inherited = this.providerLease.getStore();
+    if (inherited?.sessionId === sessionId && (borrowParent || this.maxConcurrentAgents === 1)) {
+      const releaseBorrowed = await inherited.childLane.acquire();
+      try {
+        return await fn();
+      } finally {
+        releaseBorrowed();
+      }
+    }
     let sem = this.providerSlots.get(sessionId);
     if (!sem) {
       sem = new ProviderSemaphore(this.maxConcurrentAgents);
@@ -1866,7 +2117,7 @@ export class SessionManager {
     }
     const release = await sem.acquire();
     try {
-      return await fn();
+      return await this.providerLease.run({ sessionId, childLane: new ProviderSemaphore(1) }, fn);
     } finally {
       release();
     }
@@ -1916,7 +2167,9 @@ export class SessionManager {
     for (;;) {
       const entry = this.sessions.get(sessionId);
       if (!entry) return;
-      const msgs = await entry.mailbox.readBatch(name); // bounded FIFO batch (#76)
+      // Trace curation binds one source record to its create/update calls, so it
+      // deliberately processes exactly one trace event per turn.
+      const msgs = await entry.mailbox.readBatch(name, name === "trace" || name === "auditor" ? 1 : undefined); // bounded FIFO batch (#76)
       if (msgs.length === 0) return;
       const agent = await this.ensureAgent(sessionId, name);
       if (agent.status === "stopped") return;
@@ -1929,7 +2182,39 @@ export class SessionManager {
       // Surface the delegated run immediately (derived active flag, agent list).
       this.emitSessionState(entry);
       // #167: cap concurrent provider calls across experts in this session.
-      await this.withProviderSlot(sessionId, () => agent.prompt(this.renderEnvelopes(msgs, name)));
+      if (name === "trace") {
+        const rawRecord = msgs[0]?.metadata?.traceRecord;
+        entry.currentTraceRecord = rawRecord && typeof rawRecord === "object"
+          ? rawRecord as TraceNodeRecord
+          : undefined;
+      }
+      const auditTarget = name === "auditor" ? this.coerceTraceAuditTarget(msgs[0]?.metadata?.traceAuditTarget) : undefined;
+      if (name === "auditor") entry.currentTraceAuditTarget = auditTarget;
+      try {
+        await this.withProviderSlot(sessionId, () => agent.prompt(this.renderEnvelopes(msgs, name)));
+      } finally {
+        if (name === "trace") entry.currentTraceRecord = undefined;
+        if (name === "auditor") {
+          entry.currentTraceAuditTarget = undefined;
+          if (auditTarget) entry.traceAuditQueued.delete(this.traceAuditKey(auditTarget));
+        }
+      }
+
+      if (name === "trace") {
+        // Trace creation/update is complete; auditing is dispatched afterward
+        // and never awaited by the working or Trace agent.
+        void this.enqueuePendingTraceAudits(entry);
+      } else if (name === "auditor" && auditTarget) {
+        const latest = entry.trace.auditFingerprint(auditTarget.nodeId, auditTarget.parentNodeId);
+        const stillPending = entry.trace.listPendingAuditTargets([auditTarget.nodeId])
+          .some((target) => this.traceAuditKey(target) === this.traceAuditKey(auditTarget));
+        if (stillPending && latest && latest !== auditTarget.fingerprint) {
+          // The target changed during review. The optimistic write was rejected;
+          // enqueue only this stale target again, avoiding an infinite retry
+          // when an Auditor simply declines to call the review tool.
+          void this.enqueueTraceAudit(entry, { ...auditTarget, fingerprint: latest });
+        }
+      }
 
       // #97 error path. A delegated run that ended in `error` is handled here
       // (the trace-reminder extension bails on an errored run, leaving the host
@@ -1942,6 +2227,48 @@ export class SessionManager {
       }
       entry.deliveryErrors.delete(name); // clean run → reset the streak
       entry.delegators.delete(name); // and forget the delegator (task done)
+    }
+  }
+
+  private traceAuditKey(target: Pick<TraceAuditTarget, "nodeId" | "parentNodeId">): string {
+    return target.parentNodeId ? `${target.nodeId}<-${target.parentNodeId}` : target.nodeId;
+  }
+
+  private coerceTraceAuditTarget(value: unknown): TraceAuditTarget | undefined {
+    if (!value || typeof value !== "object") return undefined;
+    const raw = value as Record<string, unknown>;
+    if (typeof raw.nodeId !== "string" || typeof raw.fingerprint !== "string") return undefined;
+    return {
+      nodeId: raw.nodeId,
+      ...(typeof raw.parentNodeId === "string" ? { parentNodeId: raw.parentNodeId } : {}),
+      fingerprint: raw.fingerprint,
+    };
+  }
+
+  private async enqueuePendingTraceAudits(entry: SessionEntry): Promise<void> {
+    for (const target of entry.trace.listPendingAuditTargets()) {
+      await this.enqueueTraceAudit(entry, target);
+    }
+  }
+
+  private async enqueueTraceAudit(entry: SessionEntry, target: TraceAuditTarget): Promise<void> {
+    const key = this.traceAuditKey(target);
+    if (entry.traceAuditQueued.has(key)) return;
+    entry.traceAuditQueued.add(key);
+    try {
+      await this.ensureAgent(entry.id, "auditor");
+      await entry.mailbox.write({
+        fromAgent: "system",
+        toAgent: "auditor",
+        msgType: "system",
+        content: target.parentNodeId
+          ? `[后台 GoT 审计] 请独立审查节点 ${target.nodeId} 的候选因果父节点 ${target.parentNodeId}。读取必要的局部 Trace 与 checkpoint 证据，然后用 edit_trace_review 提交一次结论和理由。不要通知 PI。`
+          : `[后台 GoT 审计] 请独立审查节点 ${target.nodeId} 的内容与证据充分性。读取必要的局部 Trace 与 checkpoint 证据，然后用 edit_trace_review 提交一次结论和理由。不要通知 PI。`,
+        metadata: { traceAuditTarget: target },
+      });
+      this.wakeAgent(entry.id, "auditor");
+    } catch {
+      entry.traceAuditQueued.delete(key);
     }
   }
 
@@ -2115,6 +2442,7 @@ export class SessionManager {
    */
   private deriveRunActive(entry: SessionEntry): boolean {
     if (entry.runActive) return true;
+    if (entry.subagents.list().some((run) => run.status === "queued" || run.status === "running")) return true;
     for (const a of entry.agents.values()) {
       if (a.role !== "trace" && a.status === "running") return true;
     }
@@ -2141,6 +2469,7 @@ export class SessionManager {
       ev.custom({ sessionId: entry.id }, "session_state", {
         runState: { active: this.deriveRunActive(entry), runId: entry.activeRunId },
         agents: this.listAgents(entry.id),
+        subagents: entry.subagents.list(),
         lastActivityTs: new Date(entry.lastActivityAt).toISOString(),
         domainResources: entry.domainResources,
         tokenUsage: entry.tokenUsage,
@@ -2151,6 +2480,7 @@ export class SessionManager {
   getSessionState(sessionId: string): {
     runState: { active: boolean; runId: string | null };
     agents: AgentStatus[];
+    subagents?: import("@brainpilot/protocol").SubagentStatus[];
     lastActivityTs: string;
     domainResources: DomainResources;
     tokenUsage: SessionTokenUsage;
@@ -2160,6 +2490,7 @@ export class SessionManager {
     return {
       runState: { active: this.deriveRunActive(entry), runId: entry.activeRunId },
       agents: this.listAgents(sessionId),
+      subagents: entry.subagents.list(),
       lastActivityTs: new Date(entry.lastActivityAt).toISOString(),
       domainResources: entry.domainResources,
       tokenUsage: entry.tokenUsage,
@@ -2170,6 +2501,163 @@ export class SessionManager {
   getTrace(sessionId: string): TraceGraph | undefined {
     const entry = this.sessions.get(sessionId);
     return entry?.trace.getGraph();
+  }
+
+  getTraceChanges(sessionId: string, limit = 200): import("@brainpilot/protocol").TraceChange[] | undefined {
+    return this.sessions.get(sessionId)?.trace.getChanges(limit);
+  }
+
+  getAuditReports(sessionId: string): AuditReport[] | undefined {
+    return this.sessions.get(sessionId)?.trace.getAuditReports();
+  }
+
+  async shareAuditReportWithPi(sessionId: string, auditId: string): Promise<AuditReport | undefined> {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return undefined;
+    const current = entry.trace.getAuditReports().find((report) => report.id === auditId);
+    if (!current) return undefined;
+    if (!current.sharedWithPiAt) {
+      const change = entry.trace.recordChange({
+        actor: { type: "user" },
+        action: "audit_report_shared_with_pi",
+        target: current.target ?? {},
+        reason: `User shared audit report ${auditId} with PI.`,
+        metadata: { auditReportId: auditId },
+      });
+      await this.ensureAgent(sessionId, "principal");
+      await entry.mailbox.write({
+        fromAgent: "user",
+        toAgent: "principal",
+        msgType: "system",
+        content: `用户向你反馈了审计报告 ${auditId}。请调用 get_audit_report 读取后再决定如何响应。`,
+        metadata: { auditReportId: auditId, traceChangeId: change.id },
+      });
+      this.wakeAgent(sessionId, "principal");
+    }
+    return entry.trace.getAuditReports().find((report) => report.id === auditId);
+  }
+
+  /** Diagnostic-only GoT context metrics; cache counters remain in tokenUsage. */
+  getGotViewMetrics(sessionId: string): { revision: number; estimatedTokens: number; injections: number } | undefined {
+    const metrics = this.sessions.get(sessionId)?.gotView;
+    return metrics ? { ...metrics } : undefined;
+  }
+
+  /** Principal/UI dependency decision surface; rejection is retained as a tombstone. */
+  decideTraceDependency(
+    sessionId: string,
+    dependencyId: string,
+    decision: "accept" | "reject",
+    reason?: string,
+  ): import("@brainpilot/protocol").TraceDependency | undefined {
+    return this.sessions.get(sessionId)?.trace.decideDependency(dependencyId, decision, reason);
+  }
+
+  async getTraceNodeCheckpoints(sessionId: string, nodeId: string): Promise<TraceCheckpointDetail[] | undefined> {
+    const entry = this.sessions.get(sessionId);
+    const node = entry?.trace.getNode(nodeId);
+    if (!entry || !node) return undefined;
+    const details = await Promise.all((node.checkpoints ?? []).map((checkpoint) => entry.checkpoints.detail(checkpoint.id)));
+    return details.filter((item): item is TraceCheckpointDetail => Boolean(item));
+  }
+
+  async getTraceCheckpointDiff(sessionId: string, checkpointId: string, path: string): Promise<string | undefined> {
+    return this.sessions.get(sessionId)?.checkpoints.diff(checkpointId, path);
+  }
+
+  async getTraceRestorePreview(sessionId: string, checkpointId: string): Promise<TraceRestorePreview | undefined> {
+    return this.sessions.get(sessionId)?.checkpoints.preview(checkpointId);
+  }
+
+  async getTraceCausalRollbackPreview(
+    sessionId: string,
+    nodeId: string,
+  ): Promise<TraceCausalRollbackPreview | undefined> {
+    const entry = this.sessions.get(sessionId);
+    const plan = entry?.trace.getCausalRollbackPlan(nodeId);
+    if (!entry || !plan) return undefined;
+    const checkpointIds = (await entry.checkpoints.refs(plan.checkpointIds)).map((ref) => ref.id);
+    const preview = await entry.checkpoints.previewCausal(checkpointIds);
+    return { nodeId, affectedNodeIds: plan.affectedNodeIds, affectedCheckpointIds: checkpointIds, ...preview };
+  }
+
+  async rollbackTraceNode(
+    sessionId: string,
+    nodeId: string,
+    stateToken: string,
+  ): Promise<TraceCausalRollbackResult | undefined> {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return undefined;
+    if (entry.workspaceOperationActive || this.deriveRunActive(entry)) {
+      const error = new Error("cannot roll back while the session is running");
+      (error as Error & { code?: string }).code = "SESSION_ACTIVE";
+      throw error;
+    }
+    const plan = entry.trace.getCausalRollbackPlan(nodeId);
+    if (!plan) return undefined;
+    const checkpointIds = (await entry.checkpoints.refs(plan.checkpointIds)).map((ref) => ref.id);
+    entry.workspaceOperationActive = true;
+    try {
+      const restored = await entry.checkpoints.restoreCausal(checkpointIds, stateToken);
+      const previousStatuses = entry.trace.markNodesRolledBack(plan.affectedNodeIds, nodeId);
+      const change = entry.trace.recordChange({
+        actor: { type: "user" },
+        action: "causal_rollback",
+        target: { nodeId },
+        reason: `Revoked ${plan.affectedNodeIds.length} causal descendants.`,
+        metadata: {
+          affectedNodeIds: plan.affectedNodeIds,
+          previousRevoked: previousStatuses,
+          recoveryCheckpointId: restored.recoveryCheckpointId,
+        },
+      });
+      return { nodeId, affectedNodeIds: plan.affectedNodeIds, recoveryCheckpointId: restored.recoveryCheckpointId, changeId: change.id };
+    } finally {
+      entry.workspaceOperationActive = false;
+    }
+  }
+
+  async restoreTraceCheckpoint(
+    sessionId: string,
+    checkpointId: string,
+    stateToken: string,
+  ): Promise<TraceRestoreResult | undefined> {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return undefined;
+    if (entry.workspaceOperationActive || this.deriveRunActive(entry)) {
+      const error = new Error("cannot restore while the session is running");
+      (error as Error & { code?: string }).code = "SESSION_ACTIVE";
+      throw error;
+    }
+    entry.workspaceOperationActive = true;
+    try {
+      const restored = await entry.checkpoints.restore(checkpointId, stateToken);
+      const [checkpoint] = await entry.checkpoints.refs([checkpointId]);
+      if (!checkpoint) throw new Error("restored checkpoint disappeared");
+      const graph = entry.trace.getGraph();
+      const targetNode = graph.nodes.find((node) => node.checkpoints?.some((item) => item.id === checkpointId));
+      const rollbackChange = [...entry.trace.getChanges(2_000)].reverse().find((change) =>
+        change.action === "causal_rollback" && change.metadata?.recoveryCheckpointId === checkpointId,
+      );
+      const causalStatuses = rollbackChange?.metadata?.previousRevoked && typeof rollbackChange.metadata.previousRevoked === "object"
+        ? rollbackChange.metadata.previousRevoked as Record<string, boolean>
+        : undefined;
+      if (causalStatuses) entry.trace.restoreNodeStatuses(causalStatuses);
+      const change = entry.trace.recordChange({
+        actor: { type: "user" },
+        action: causalStatuses ? "causal_rollback_undo" : "workspace_restore",
+        target: targetNode ? { nodeId: targetNode.id } : {},
+        reason: `Restored workspace checkpoint ${checkpointId}.`,
+        metadata: {
+          restoredCheckpointId: checkpointId,
+          recoveryCheckpointId: restored.recoveryCheckpointId,
+          ...(rollbackChange ? { rollbackChangeId: rollbackChange.id } : {}),
+        },
+      });
+      return { ...restored, changeId: change.id };
+    } finally {
+      entry.workspaceOperationActive = false;
+    }
   }
 
   /**
@@ -2314,7 +2802,7 @@ export class SessionManager {
   /** §7: flush all persisted state before exit. */
   async emergencySaveAll(): Promise<void> {
     await Promise.all(
-      [...this.sessions.values()].flatMap((e) => [e.bus.flush(), e.mailbox.flush(), e.trace.flush(), this.writeMeta(e)]),
+      [...this.sessions.values()].flatMap((e) => [e.bus.flush(), e.mailbox.flush(), e.trace.flush(), e.subagents.flush(), this.writeMeta(e)]),
     );
     await this.mcpBridge?.close().catch(() => {});
   }
@@ -2384,6 +2872,7 @@ export class SessionManager {
     } catch {
       /* no trace yet */
     }
+    await entry.trace.recoverChanges();
   }
 
   private usagePath(sid: string): string {
