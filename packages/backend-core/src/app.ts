@@ -61,6 +61,20 @@ import {
   subscribeKbBuild,
 } from "./kb-builder.js";
 import { computeKbInventory } from "./kb-inventory.js";
+import {
+  installPlugin,
+  listInstalledPlugins,
+  listMarketplace,
+  listPluginUpdates,
+  listEnabledPreviewers,
+  listEnabledPluginApps,
+  readEnabledPluginUi,
+  readEnabledPluginAsset,
+  setPluginEnabled,
+  rollbackPlugin,
+  uninstallPlugin,
+  updatePlugin,
+} from "./plugins.js";
 
 export interface CreateAppOptions {
   orchestrator: Orchestrator;
@@ -231,6 +245,7 @@ export function createApp(options: CreateAppOptions): Hono {
   api.get("/sandbox/:id/files", forward("listFiles", { idParam: "id", withQuery: true }));
   api.get("/sandbox/:id/files/content", forward("readFile", { idParam: "id", withQuery: true }));
   api.get("/sandbox/:id/files/raw", forward("readRawFile", { idParam: "id", withQuery: true }));
+  api.get("/sandbox/:id/files/neuro-preview", forward("previewNeuroFile", { idParam: "id", withQuery: true }));
   api.delete("/sandbox/:id/files", forward("deleteFile", { idParam: "id", withQuery: true }));
   // #47/#256: file upload. A base64 JSON body goes through the buffered
   // `forward` helper; a raw `application/octet-stream` body is streamed to the
@@ -409,6 +424,89 @@ export function createApp(options: CreateAppOptions): Hono {
   api.delete("/mcp-servers/:name", async (c) => {
     const ok = await deleteMcpServer(dataDir, c.req.param("name"));
     if (!ok) return c.json({ error: "not found" }, 404);
+    return c.body(null, 204);
+  });
+
+  // ---- Plugin marketplace control plane ---------------------------------
+  // The catalogue is deployment-curated at <dataDir>/plugins/marketplace.json.
+  // Installed UI is served only for enabled previewers and executes in the
+  // browser's sandboxed iframe host, never inside this backend process.
+  api.get("/plugins/marketplace", async (c) => c.json(await listMarketplace(dataDir)));
+  api.get("/plugins/installed", async (c) => c.json(await listInstalledPlugins(dataDir)));
+  api.get("/plugins/updates", async (c) => c.json(await listPluginUpdates(dataDir)));
+  api.get("/plugins/enabled-previewers", async (c) => c.json(await listEnabledPreviewers(dataDir)));
+  api.get("/plugins/enabled-apps", async (c) => c.json(await listEnabledPluginApps(dataDir)));
+  api.get("/plugins/:id/:version/ui", async (c) => {
+    const html = await readEnabledPluginUi(dataDir, c.req.param("id"), c.req.param("version"));
+    if (html === null) return c.json({ error: "enabled plugin UI not found" }, 404);
+    c.header("Content-Type", "text/html; charset=utf-8");
+    c.header("Cache-Control", "no-store");
+    c.header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; font-src 'none'; frame-ancestors 'self'");
+    c.header("X-Content-Type-Options", "nosniff");
+    return c.body(html);
+  });
+  api.get("/plugins/:id/:version/assets/*", async (c) => {
+    const encodedAsset = c.req.path.split("/assets/")[1] ?? "";
+    let asset = "";
+    try { asset = encodedAsset.split("/").map(decodeURIComponent).join("/"); } catch { return c.json({ error: "invalid plugin asset path" }, 400); }
+    const bytes = await readEnabledPluginAsset(dataDir, c.req.param("id"), c.req.param("version"), asset);
+    if (bytes === null) return c.json({ error: "enabled plugin asset not found" }, 404);
+    const extension = asset.split(".").pop()?.toLowerCase();
+    const contentType = extension === "js" || extension === "mjs" ? "text/javascript; charset=utf-8"
+      : extension === "css" ? "text/css; charset=utf-8"
+        : extension === "html" ? "text/html; charset=utf-8"
+          : extension === "json" ? "application/json; charset=utf-8"
+            : extension === "wasm" ? "application/wasm"
+              : extension === "svg" ? "image/svg+xml"
+                : extension === "png" ? "image/png"
+                  : "application/octet-stream";
+    c.header("Content-Type", contentType);
+    c.header("Cache-Control", "no-store");
+    c.header("X-Content-Type-Options", "nosniff");
+    if (extension === "html") c.header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'self'");
+    return c.body(bytes as unknown as ArrayBuffer);
+  });
+  api.post("/plugins/install", async (c) => {
+    const body = await safeJson(c);
+    const id = typeof body.id === "string" ? body.id : "";
+    const version = typeof body.version === "string" ? body.version : undefined;
+    if (!id) return c.json({ error: "plugin id is required" }, 400);
+    try {
+      const installed = await installPlugin(dataDir, id, version);
+      if (!installed) return c.json({ error: "plugin not found in marketplace" }, 404);
+      return c.json(installed, 201);
+    } catch (error) {
+      return c.json({ error: (error as Error).message }, 400);
+    }
+  });
+  api.put("/plugins/:id/enabled", async (c) => {
+    const body = await safeJson(c);
+    if (typeof body.enabled !== "boolean") return c.json({ error: "enabled must be boolean" }, 400);
+    const installed = await setPluginEnabled(dataDir, c.req.param("id"), body.enabled);
+    if (!installed) return c.json({ error: "plugin not installed" }, 404);
+    return c.json(installed);
+  });
+  api.post("/plugins/:id/update", async (c) => {
+    try {
+      const installed = await updatePlugin(dataDir, c.req.param("id"));
+      if (!installed) return c.json({ error: "plugin not installed" }, 404);
+      return c.json(installed);
+    } catch (error) {
+      return c.json({ error: (error as Error).message }, 400);
+    }
+  });
+  api.post("/plugins/:id/rollback", async (c) => {
+    try {
+      const installed = await rollbackPlugin(dataDir, c.req.param("id"));
+      if (!installed) return c.json({ error: "plugin not installed" }, 404);
+      return c.json(installed);
+    } catch (error) {
+      return c.json({ error: (error as Error).message }, 400);
+    }
+  });
+  api.delete("/plugins/:id", async (c) => {
+    const deleted = await uninstallPlugin(dataDir, c.req.param("id"));
+    if (!deleted) return c.json({ error: "plugin not installed" }, 404);
     return c.body(null, 204);
   });
 

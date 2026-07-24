@@ -288,6 +288,13 @@ export function createServer(opts: SessionManagerOptions & { manager?: SessionMa
     }
   });
 
+  app.get("/sessions/:id/files/neuro-preview", async (c) => {
+    const path = c.req.query("path");
+    if (!path) return c.json({ error: "path required" }, 400);
+    try { return c.json(await manager.previewNeuroFile(c.req.param("id"), path)); }
+    catch (err) { return c.json({ error: (err as Error).message }, 400); }
+  });
+
   app.delete("/sessions/:id/files", async (c) => {
     const path = c.req.query("path");
     if (!path) return c.json({ error: "path required" }, 400);

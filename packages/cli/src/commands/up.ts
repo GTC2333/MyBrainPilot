@@ -29,6 +29,8 @@ export interface UpOptions {
   dir?: string;
   /** `--port <n>` backend port (runtime = port+1). */
   port?: number;
+  /** `--host <host>` interface to bind (defaults to loopback for local use). */
+  host?: string;
   /** Run the backend in-process (default true). Pass `--detach` for background. */
   foreground?: boolean;
   /** `--no-open` to suppress the browser. */
@@ -209,7 +211,10 @@ export async function up(
   // 1. Resolve config.
   const dataDir = resolveDataDir({ dir: options.dir, env, cwd: deps.cwd });
   const port = options.port ?? (Number(env.BP_PORT) || DEFAULT_PORT);
-  const host = "127.0.0.1";
+  // Keep source launches private by default, but permit an explicit bind for
+  // a remote machine, container port mapping, or a development port forward.
+  // `BP_HOST` matches backend-core / Docker's existing configuration name.
+  const host = options.host ?? env.BP_HOST ?? "127.0.0.1";
   const foreground = options.foreground ?? true;
   const open = options.open ?? true;
   const mode = resolveUpMode(options.mode, env);
@@ -246,10 +251,14 @@ export async function up(
     log(pc.dim("    To run from source instead, drop --mode / BP_ORCHESTRATOR (defaults to local)."));
   }
 
-  // 2. Scaffold if absent (idempotent).
+  // 2. Scaffold if absent. Existing installations receive newly introduced
+  // lightweight template files without re-copying the large skills catalog;
+  // write-if-absent preserves every local edit.
   if (!(await isScaffolded(dataDir))) {
     log(pc.dim(`Scaffolding ${dataDir} ...`));
     await scaffold(dataDir, { port });
+  } else {
+    await scaffold(dataDir, { port, skipSkillCopy: true });
   }
 
   // 2b. Non-blocking banner if any on-disk prompt overrides have drifted from
@@ -300,7 +309,13 @@ export async function up(
     if (!free) throw new PortInUseError(p);
   }
 
-  const url = `http://${host}:${cfg.port}`;
+  // `0.0.0.0` / `::` are valid bind addresses but not destinations a browser
+  // should navigate to. In particular, an SSH port forward normally listens
+  // only on the client's loopback interface. Keep binding broadly when asked,
+  // while opening/printing a usable local URL. Remote users can replace the
+  // loopback host with the server's public hostname or IP.
+  const accessHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+  const url = `http://${accessHost}:${cfg.port}`;
 
   // 5. Start the backend.
   if (foreground) {

@@ -50,6 +50,35 @@ export { RuntimeClient, buildPath } from "./runtime-client.js";
 export type { RuntimeClientOptions, ForwardOptions } from "./runtime-client.js";
 
 export {
+  PLUGIN_API_VERSION,
+  parsePluginManifest,
+  listMarketplace,
+  listInstalledPlugins,
+  listEnabledPreviewers,
+  listEnabledPluginApps,
+  listPluginUpdates,
+  readEnabledPluginUi,
+  readEnabledPluginAsset,
+  installPlugin,
+  updatePlugin,
+  rollbackPlugin,
+  setPluginEnabled,
+  uninstallPlugin,
+} from "./plugins.js";
+export type {
+  PluginKind,
+  PluginPermission,
+  PluginManifest,
+  PluginPreviewerContribution,
+  MarketplaceEntry,
+  MarketplaceRelease,
+  InstalledPlugin,
+  PluginUpdateStatus,
+  EnabledPreviewer,
+  EnabledPluginApp,
+} from "./plugins.js";
+
+export {
   resolveProvider,
   readLocalSettings,
   writeLocalSettings,

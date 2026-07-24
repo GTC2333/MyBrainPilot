@@ -29,7 +29,9 @@
     "preview": "vite preview",
     "test": "vitest run --config vitest.config.ts"
   },
-  "dependencies": {},
+  "dependencies": {
+    "@brainpilot/plugin-sdk": "^0.1.0"
+  },
   "devDependencies": {
     "@brainpilot/protocol": "^0.1.0",
     "@fontsource-variable/geist": "^5.2.9",

@@ -419,6 +419,16 @@ docker compose up -d --build
 
 打开 <http://localhost:9001>（或你的 `BP_MAIN_PORT`）。停止用 `docker compose down`。
 
+如果从远程机器、容器端口映射或开发端口转发访问源码启动的服务，请显式绑定到全部网卡：
+
+```bash
+npm run bp -- up --host 0.0.0.0 --port 10000 --no-open
+```
+
+默认只监听 `127.0.0.1`，以避免无意中把本地服务暴露到网络。
+`0.0.0.0` 仅是监听地址；通过 SSH 端口转发时，请在本机浏览器使用
+`http://127.0.0.1:10000`。
+
 默认构建使用 **CPU** 沙箱 stage —— 无需 GPU,也无需私有镜像访问权限。
 GPU 模式（`docker-compose.gpu.yml`）基于私有的 `brainpilot-gpu-base` 镜像,仅供内部用户使用;
 没有 ghcr 访问权限无法拉取,CPU 默认路径也不需要它。

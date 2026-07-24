@@ -10,7 +10,8 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
-    "dist"
+    "dist",
+    "plugins"
   ],
   "repository": {
     "type": "git",
@@ -37,6 +38,7 @@
     "start": "node ./dist/server.js"
   },
   "dependencies": {
+    "@brainpilot/plugin-sdk": "^0.1.0",
     "@brainpilot/protocol": "^0.1.0",
     "@brainpilot/runtime": "^0.1.0",
     "@hono/node-server": "^1.13.0",

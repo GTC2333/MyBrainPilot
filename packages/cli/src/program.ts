@@ -14,6 +14,7 @@ import { init } from "./commands/init.js";
 import { logs } from "./commands/logs.js";
 import { runList, runDiff, runReset } from "./commands/template.js";
 import { spawnDetachedBackend } from "./spawn-backend.js";
+import { pluginCreate, pluginPack, pluginValidate } from "./commands/plugin.js";
 
 /** Hooks injectable for tests so `run()` never touches a real server/process. */
 export interface ProgramDeps {
@@ -82,6 +83,7 @@ export function buildProgram(deps: ProgramDeps = {}): Command {
     .description("Start the BrainPilot backend (+runtime) and open the UI (foreground by default; Ctrl-C to stop)")
     .option("-d, --dir <path>", "data directory (default ./brainpilot)")
     .option("-p, --port <n>", "backend port (runtime uses port+1)", parsePort)
+    .option("--host <host>", "host/interface to bind (default 127.0.0.1)")
     .option("--detach", "run the backend as a background process")
     .option("--no-open", "do not open the browser")
     .option(
@@ -95,6 +97,7 @@ export function buildProgram(deps: ProgramDeps = {}): Command {
         {
           dir: opts.dir,
           port: opts.port,
+          host: opts.host,
           foreground,
           open: opts.open,
           mode: opts.mode,
@@ -151,6 +154,27 @@ export function buildProgram(deps: ProgramDeps = {}): Command {
     .action(async (opts) => {
       await templateListFn({ dir: opts.dir });
     });
+
+  const plugin = program
+    .command("plugin")
+    .description("Create, validate, and package BrainPilot plugins");
+
+  plugin
+    .command("create <directory>")
+    .requiredOption("--id <id>", "reverse-domain plugin id, e.g. org.example.viewer")
+    .description("Create a Preview Plugin SDK v1 project")
+    .action(async (directory, opts) => pluginCreate({ dir: directory, id: opts.id }));
+
+  plugin
+    .command("validate [directory]")
+    .description("Validate a plugin manifest")
+    .action(async (directory = ".") => pluginValidate({ dir: directory }));
+
+  plugin
+    .command("pack [directory]")
+    .option("-o, --output <path>", "bundle output path")
+    .description("Validate and create a marketplace bundle")
+    .action(async (directory = ".", opts) => pluginPack({ dir: directory, output: opts.output }));
 
   template
     .command("diff [agent]")

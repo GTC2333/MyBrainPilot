@@ -40,6 +40,7 @@ import {
   serializeSettings,
   User,
 } from "../contracts/backend";
+import type { PreviewerContribution } from "@brainpilot/plugin-sdk";
 import { runtimeConfig } from "../config";
 import { mockBackend } from "../mocks/backend";
 import { RawAgUiEvent } from "../contracts/demoBundle";
@@ -532,6 +533,11 @@ export const api = {
       return res.blob();
     },
 
+    async neuroPreview(sandboxId: string, path: string): Promise<unknown> {
+      const params = new URLSearchParams({ path });
+      return handleJson(await apiFetch(`${API_BASE}/sandbox/${sandboxId}/files/neuro-preview?${params}`, { headers: authHeaders() }));
+    },
+
     async readFileBlob(sandboxId: string, path: string): Promise<Blob> {
       return this.readRawFile(sandboxId, path);
     },
@@ -1002,6 +1008,53 @@ export const api = {
           headers: authHeaders(),
         }),
       );
+    },
+  },
+
+  plugins: {
+    async marketplace(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; categories?: string[]; permissions?: string[] }; publisher: string; verified: boolean; status?: "test"; releases?: Array<{ version: string; publishedAt: string; releaseNotes: string }> }>> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/marketplace`, { headers: authHeaders() }));
+    },
+    async installed(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string }; publisher: string; verified: boolean; enabled: boolean; activeVersion: string; previousVersion?: string; updatedAt?: string }>> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/installed`, { headers: authHeaders() }));
+    },
+    async enabledPreviewers(): Promise<Array<{ pluginId: string; pluginVersion: string; displayName: string; previewer: PreviewerContribution }>> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/enabled-previewers`, { headers: authHeaders() }));
+    },
+    async enabledApps(): Promise<Array<{ type: "knowledge-base" | "ui-panel" | "literature-provider" | "workflow"; pluginId: string; pluginVersion: string; displayName: string; contribution: { id: string; title: string; entry: string } }>> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/enabled-apps`, { headers: authHeaders() }));
+    },
+    async updates(): Promise<Array<{ pluginId: string; currentVersion: string; latestVersion: string; updateAvailable: boolean; previousVersion?: string; releaseNotes?: string; publishedAt?: string }>> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/updates`, { headers: authHeaders() }));
+    },
+    previewAssetUrl(pluginId: string, version: string, asset: string): string {
+      return `${API_BASE}/plugins/${encodeURIComponent(pluginId)}/${encodeURIComponent(version)}/assets/${asset.split("/").map(encodeURIComponent).join("/")}`;
+    },
+    previewUiUrl(pluginId: string, version: string): string {
+      return `${API_BASE}/plugins/${encodeURIComponent(pluginId)}/${encodeURIComponent(version)}/ui`;
+    },
+    async install(id: string): Promise<unknown> {
+      return handleJson(await apiFetch(`${API_BASE}/plugins/install`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ id }) }));
+    },
+    async setEnabled(id: string, enabled: boolean): Promise<unknown> {
+      const result = await handleJson(await apiFetch(`${API_BASE}/plugins/${encodeURIComponent(id)}/enabled`, { method: "PUT", headers: authHeaders(), body: JSON.stringify({ enabled }) }));
+      window.dispatchEvent(new CustomEvent("brainpilot:plugins-changed"));
+      return result;
+    },
+    async update(id: string): Promise<unknown> {
+      const result = await handleJson(await apiFetch(`${API_BASE}/plugins/${encodeURIComponent(id)}/update`, { method: "POST", headers: authHeaders() }));
+      window.dispatchEvent(new CustomEvent("brainpilot:plugins-changed"));
+      return result;
+    },
+    async rollback(id: string): Promise<unknown> {
+      const result = await handleJson(await apiFetch(`${API_BASE}/plugins/${encodeURIComponent(id)}/rollback`, { method: "POST", headers: authHeaders() }));
+      window.dispatchEvent(new CustomEvent("brainpilot:plugins-changed"));
+      return result;
     },
   },
 

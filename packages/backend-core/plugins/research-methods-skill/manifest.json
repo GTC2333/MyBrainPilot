@@ -1,0 +1,11 @@
+{
+  "id": "org.brainpilot.research-methods-skill",
+  "version": "0.1.0",
+  "apiVersion": "1",
+  "displayName": "Research Methods Skill",
+  "description": "A minimal marketplace-installed reproducibility checklist skill.",
+  "categories": ["skills"],
+  "kind": "skill-pack",
+  "engines": { "brainpilot": ">=0.1.0 <1.0.0" },
+  "contributes": { "skills": [{ "id": "reproducibility-checklist", "title": "Reproducibility Checklist", "entry": "content/SKILL.md" }] }
+}

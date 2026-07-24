@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { Check, Database, Eye, EyeOff, Loader2, Plug, Plus, Settings, SlidersHorizontal, Trash2, UserRound, Wrench, X } from "lucide-react";
+import { Check, Database, Eye, EyeOff, Loader2, Package, Plug, Plus, Settings, SlidersHorizontal, Trash2, UserRound, Wrench, X } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { McpServerEntry, ProviderProfile, ProviderApi } from "../../contracts/backend";
 import { useAuth } from "../../contexts/AuthContext";
@@ -20,7 +20,7 @@ import {
 } from "./providerFormValidation";
 import { listFocusable, resolveEscapeLayer, trapFocusKeyDown } from "./settingsModalStack";
 
-export type SettingsTab = "account" | "providers" | "mcp" | "knowledgeBase" | "preferences";
+export type SettingsTab = "account" | "providers" | "mcp" | "plugins" | "knowledgeBase" | "preferences";
 
 type SettingsDialogProps = {
   isOpen: boolean;
@@ -38,6 +38,7 @@ const ALL_TABS: Array<{ id: SettingsTab; labelKey: string; icon: LucideIcon }> =
   // stability; the label + icon shift to a generic tool motif since the tab
   // now covers more than MCP.
   { id: "mcp", labelKey: "settings.tab.mcp", icon: Wrench },
+  { id: "plugins", labelKey: "settings.tab.plugins", icon: Package },
   { id: "knowledgeBase", labelKey: "settings.tab.knowledgeBase", icon: Database },
   { id: "preferences", labelKey: "settings.tab.preferences", icon: Settings },
 ];
@@ -81,6 +82,8 @@ const DEFAULT_MCP_FORM = {
   url: "",
 };
 
+type EnabledPluginApp = { type: "knowledge-base" | "ui-panel" | "literature-provider" | "workflow"; pluginId: string; pluginVersion: string; displayName: string; contribution: { id: string; title: string; entry: string } };
+
 const colorOptions = ["#111111", "#16a34a", "#2563eb", "#7c3aed", "#f59e0b", "#d92d20", "#64748b"];
 const PROVIDER_UPDATED_EVENT = "provider-profiles-updated";
 
@@ -98,6 +101,9 @@ export function SettingsDialog({ isOpen, onClose, initialTab }: SettingsDialogPr
   const [activeTab, setActiveTab] = useState<SettingsTab>(tabs[0].id);
   const [providers, setProviders] = useState<ProviderProfile[]>([]);
   const [mcpServers, setMcpServers] = useState<McpServerEntry[]>([]);
+  const [installedPlugins, setInstalledPlugins] = useState<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string }; publisher: string; verified: boolean; enabled: boolean }>>([]);
+  const [enabledPluginApps, setEnabledPluginApps] = useState<EnabledPluginApp[]>([]);
+  const [openPluginApp, setOpenPluginApp] = useState<EnabledPluginApp | null>(null);
   const [providerForm, setProviderForm] = useState(DEFAULT_PROVIDER_FORM);
   const [editingProviderId, setEditingProviderId] = useState<string | null>(null);
   const [isProviderFormOpen, setIsProviderFormOpen] = useState(false);
@@ -134,13 +140,18 @@ export function SettingsDialog({ isOpen, onClose, initialTab }: SettingsDialogPr
     setIsLoading(true);
     setError(null);
     try {
-      const [nextProviders, nextMcpServers, healthProfiles] = await Promise.all([
+      const [nextProviders, nextMcpServers, healthProfiles, nextInstalledPlugins, nextEnabledApps] = await Promise.all([
         api.providers.list(),
         api.mcpServers.list(),
         api.providers.health().catch(() => [] as ProviderProfile[]),
+        api.plugins.installed(),
+        api.plugins.enabledApps(),
       ]);
       setProviders(mergeHealth(nextProviders, healthProfiles));
       setMcpServers(nextMcpServers);
+      setInstalledPlugins(nextInstalledPlugins);
+      setEnabledPluginApps(nextEnabledApps);
+      if (openPluginApp && !nextEnabledApps.some((app) => app.pluginId === openPluginApp.pluginId && app.contribution.id === openPluginApp.contribution.id)) setOpenPluginApp(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : t("settings.loadFailed"));
     } finally {
@@ -701,6 +712,19 @@ export function SettingsDialog({ isOpen, onClose, initialTab }: SettingsDialogPr
                 )}
                 </section>
               </>
+            ) : null}
+
+            {activeTab === "plugins" ? (
+              <section className="settings-section">
+                <div className="settings-section__header"><div><h3>{t("settings.plugins.title")}</h3><p>{t("settings.plugins.description")}</p></div></div>
+                {installedPlugins.length === 0 ? <div className="settings-empty"><Package size={22} /><strong>{t("settings.plugins.empty")}</strong><p>{t("settings.plugins.emptyHint")}</p></div> : (
+                  <div className="settings-list">{installedPlugins.map((plugin) => {
+                    const app = enabledPluginApps.find((candidate) => candidate.pluginId === plugin.manifest.id);
+                    return <article className="settings-list-item" key={plugin.manifest.id}><div><strong>{plugin.manifest.displayName}{plugin.verified ? ` · ${t("marketplace.verified")}` : ""}</strong><span>{plugin.manifest.description} · {plugin.publisher} · v{plugin.manifest.version}</span></div><div className="settings-list-item__actions">{app ? <button onClick={() => setOpenPluginApp(app)} type="button">{t("marketplace.open")}</button> : null}<button onClick={() => void api.plugins.setEnabled(plugin.manifest.id, !plugin.enabled).then(loadSettings).catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)))} type="button">{t(plugin.enabled ? "marketplace.disable" : "marketplace.enable")}</button></div></article>;
+                  })}</div>
+                )}
+                {openPluginApp ? <div className="plugin-app-preview"><div className="plugin-app-preview__header"><strong>{openPluginApp.contribution.title}</strong><button onClick={() => setOpenPluginApp(null)} type="button"><X size={14} /> {t("marketplace.close")}</button></div><iframe sandbox="allow-scripts" src={api.plugins.previewAssetUrl(openPluginApp.pluginId, openPluginApp.pluginVersion, openPluginApp.contribution.entry)} title={openPluginApp.contribution.title} /></div> : null}
+              </section>
             ) : null}
 
             {runtimeConfig.knowledgeBaseSettingsEnabled && activeTab === "knowledgeBase" ? (

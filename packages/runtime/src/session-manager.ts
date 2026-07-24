@@ -60,6 +60,7 @@ import {
   withSharedRootDirective,
 } from "./personas.js";
 import { renderAgentStatusBlock, collectAgentStatusLines } from "./extensions/agent-status.js";
+import { runNeuroPreview, type NeuroPreview } from "./neuro-preview.js";
 import { isPrincipalGotViewEnabled, resolveGotViewMaxTokens } from "./extensions/got-view.js";
 import { McpBridge, loadMcpServersConfig } from "./mcp-bridge.js";
 import { loadToolToggles, isToolEnabled, type ToolToggles } from "./tool-toggles.js";
@@ -881,6 +882,17 @@ export class SessionManager {
     await this.ensureLayoutForPath(rel);
     const abs = this.resolveManagedPath(sid, rel).abs;
     return readFile(abs);
+  }
+
+  /** Produce bounded derived data for the trusted neuroscience preview worker. */
+  async previewNeuroFile(sid: string, rel: string): Promise<NeuroPreview> {
+    await this.ensureLayoutForPath(rel);
+    const abs = this.resolveManagedPath(sid, rel).abs;
+    const lower = rel.toLowerCase();
+    if (![".fif", ".nwb", ".snirf"].some((suffix) => lower.endsWith(suffix))) throw new Error("unsupported neuro preview format");
+    const info = await stat(abs);
+    if (info.size > 512 * 1024 * 1024) throw new Error("neuro preview is limited to 512 MiB");
+    return runNeuroPreview(abs);
   }
 
   /** Delete a workspace file. Returns false if it was already gone. */

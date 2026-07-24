@@ -28,6 +28,8 @@ import { IconButton } from "../primitives/IconButton";
 import { UploadProgressBar } from "../primitives/UploadProgressBar";
 import { ONE_MB, MAX_BINARY_PREVIEW, formatBytes, formatModified, getPreviewKind, isMarkdown } from "./filePreview";
 import { FilePreviewView, PreviewSource } from "./FilePreviewView";
+import { PluginPreviewHost } from "./PluginPreviewHost";
+import { matchEnabledPreviewer, type EnabledPreviewer } from "./previewerRegistry";
 
 /** #305: in-flight persistent-library upload state for the progress row. */
 type DataUploadState = {
@@ -324,6 +326,18 @@ export function FileSidebar({ isOpen, onClose, onResize, onResizeEnd, onResizeSt
     },
     [currentSandbox, sandboxId, t],
   );
+
+  useEffect(() => {
+    const handleWorkspaceRestored = (event: Event) => {
+      const restoredSessionId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
+      if (!sandboxId || restoredSessionId !== sandboxId) return;
+      setSelectedContent(null);
+      setSelectedDownloadPaths(new Set());
+      void loadDirectory(WORKSPACE_ROOT_PATH);
+    };
+    window.addEventListener("brainpilot:workspace-restored", handleWorkspaceRestored);
+    return () => window.removeEventListener("brainpilot:workspace-restored", handleWorkspaceRestored);
+  }, [loadDirectory, sandboxId]);
 
   useEffect(() => {
     if (isOpen && currentSandbox?.status === "running") {
@@ -953,8 +967,20 @@ function FilePreviewPanel({
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [blobError, setBlobError] = useState<string | null>(null);
   const [isDownloading, setIsDownloading] = useState(false);
+  const [enabledPreviewers, setEnabledPreviewers] = useState<EnabledPreviewer[]>([]);
   const previewResizeStartRef = useRef<{ pointerX: number; width: number } | null>(null);
   const previewKind = file ? getPreviewKind(file.name) : "download";
+  const pluginPreviewer = file ? matchEnabledPreviewer(file.name, enabledPreviewers) : null;
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = () => void api.plugins.enabledPreviewers()
+      .then((previewers) => { if (!cancelled) setEnabledPreviewers(previewers); })
+      .catch(() => { if (!cancelled) setEnabledPreviewers([]); });
+    load();
+    window.addEventListener("brainpilot:plugins-changed", load);
+    return () => { cancelled = true; window.removeEventListener("brainpilot:plugins-changed", load); };
+  }, []);
 
   useEffect(() => {
     if (
@@ -1113,15 +1139,25 @@ function FilePreviewPanel({
         </div>
       </dl>
 
-      <FilePreviewView
-        name={file.name}
-        source={previewSource}
-        renderMarkdown={isMarkdown(file.name)}
-        error={blobError}
-        t={t}
-        onDownload={sandboxId ? () => void downloadFile() : undefined}
-        isDownloading={isDownloading}
-      />
+      {pluginPreviewer && sandboxId && file.size <= MAX_BINARY_PREVIEW ? (
+        <PluginPreviewHost
+          key={`${pluginPreviewer.pluginId}:${pluginPreviewer.pluginVersion}:${file.path}`}
+          previewer={pluginPreviewer}
+          sandboxId={sandboxId}
+          path={file.path}
+          name={file.name}
+        />
+      ) : (
+        <FilePreviewView
+          name={file.name}
+          source={pluginPreviewer && file.size > MAX_BINARY_PREVIEW ? { kind: "tooLarge" } : previewSource}
+          renderMarkdown={isMarkdown(file.name)}
+          error={blobError}
+          t={t}
+          onDownload={sandboxId ? () => void downloadFile() : undefined}
+          isDownloading={isDownloading}
+        />
+      )}
     </section>
   );
 }

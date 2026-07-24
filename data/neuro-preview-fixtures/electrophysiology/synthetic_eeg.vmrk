@@ -1,0 +1,8 @@
+Brain Vision Data Exchange Marker File, Version 1.0
+
+[Common Infos]
+DataFile=synthetic_eeg.eeg
+
+[Marker Infos]
+Mk1=Stimulus,S  1,251,1,0
+Mk2=Stimulus,S  2,626,1,0

@@ -1,0 +1,43 @@
+{
+  "id": "org.brainpilot.nifti-viewer",
+  "version": "0.1.0",
+  "apiVersion": "1",
+  "displayName": "Neuroscience Data Viewer",
+  "description": "Read-only previews for neuroimaging, EEG, microscopy, and neurophysiology containers.",
+  "categories": ["visualization"],
+  "kind": "previewer",
+  "engines": { "brainpilot": ">=0.1.0" },
+  "permissions": ["read:workspace", "read:data", "compute:worker"],
+  "contributes": {
+    "previewers": [
+      {
+        "id": "nifti",
+        "match": { "extensions": [".nii", ".nii.gz"] },
+        "priority": 100,
+        "mode": "readonly",
+        "entry": "ui/index.html"
+      },
+      {
+        "id": "eeg",
+        "match": { "extensions": [".edf", ".vhdr", ".eeg", ".vmrk"] },
+        "priority": 100,
+        "mode": "readonly",
+        "entry": "ui/index.html"
+      },
+      {
+        "id": "worker-neuro",
+        "match": { "extensions": [".fif", ".nwb", ".snirf"] },
+        "priority": 200,
+        "mode": "readonly",
+        "entry": "ui/worker.html"
+      },
+      {
+        "id": "microscopy",
+        "match": { "extensions": [".ome.tif", ".ome.tiff", ".tif", ".tiff"] },
+        "priority": 100,
+        "mode": "readonly",
+        "entry": "ui/index.html"
+      }
+    ]
+  }
+}

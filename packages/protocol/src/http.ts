@@ -333,6 +333,8 @@ export const RUNTIME_ROUTES = {
   listFiles: { method: "GET", path: "/sessions/:id/files" },
   readFile: { method: "GET", path: "/sessions/:id/files/content" },
   readRawFile: { method: "GET", path: "/sessions/:id/files/raw" },
+  /** Bounded, trusted-worker derived preview for supported neuroscience files. */
+  previewNeuroFile: { method: "GET", path: "/sessions/:id/files/neuro-preview" },
   deleteFile: { method: "DELETE", path: "/sessions/:id/files" },
   /**
    * #47/#256: upload a file into the workspace. Two shapes negotiated by

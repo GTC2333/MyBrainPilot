@@ -1,0 +1,11 @@
+{
+  "id": "org.brainpilot.brain-atlas-knowledge",
+  "version": "0.1.0",
+  "apiVersion": "1",
+  "displayName": "Brain Atlas Knowledge",
+  "description": "A small static knowledge-base demonstrator for brain atlas terminology.",
+  "categories": ["knowledge"],
+  "kind": "knowledge-base",
+  "engines": { "brainpilot": ">=0.1.0 <1.0.0" },
+  "contributes": { "knowledgeBases": [{ "id": "atlas-basics", "title": "Brain Atlas Basics", "entry": "ui/index.html", "format": "html" }] }
+}

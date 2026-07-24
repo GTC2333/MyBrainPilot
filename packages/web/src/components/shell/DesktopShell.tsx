@@ -7,6 +7,7 @@ import { useT } from "../../i18n/useT";
 import { runtimeConfig } from "../../config";
 import { PromptComposer } from "../chat/PromptComposer";
 import { DemoView } from "../demo/DemoView";
+import { PluginMarketplace } from "../plugins/PluginMarketplace";
 import { FileSidebar } from "../files/FileSidebar";
 import { IconButton } from "../primitives/IconButton";
 import { SearchDialog } from "../search/SearchDialog";
@@ -31,7 +32,7 @@ export function DesktopShell() {
   const [userCollapsed, setUserCollapsed] = useState<boolean | null>(null);
   const [isNarrow, setIsNarrow] = useState(false);
   const isSidebarCollapsed = userCollapsed ?? isNarrow;
-  const [activePage, setActivePage] = useState<"workspace" | "demo">("workspace");
+  const [activePage, setActivePage] = useState<"workspace" | "demo" | "plugins">("workspace");
   // Bumped on every sidebar "Live Demo" click so DemoView returns to its
   // session-selection landing even when the demo page is already open (#111).
   const [demoResetSignal, setDemoResetSignal] = useState(0);
@@ -153,6 +154,7 @@ export function DesktopShell() {
           setDemoResetSignal((n) => n + 1);
         }}
         onGoWorkspace={() => setActivePage("workspace")}
+        onOpenPlugins={() => setActivePage("plugins")}
         onOpenSettings={() => openSettings()}
         onOpenSearch={() => setIsSearchOpen(true)}
         onResizeStart={(pointerX) => {
@@ -168,6 +170,8 @@ export function DesktopShell() {
 
       {activePage === "demo" ? (
         <DemoView resetSignal={demoResetSignal} />
+      ) : activePage === "plugins" ? (
+        <PluginMarketplace />
       ) : (
       <main
         className={`workspace ${isFilesOpen ? "workspace--files-open" : ""} ${
