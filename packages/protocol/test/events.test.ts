@@ -11,6 +11,7 @@ import {
   SystemMessageEventSchema,
   UserInputRequestEventSchema,
   UserInputResponseEventSchema,
+  UserInputCancelledEventSchema,
 } from "../src/events.js";
 
 describe("AG-UI event union — NEW events", () => {
@@ -82,6 +83,18 @@ describe("AG-UI event union — NEW events", () => {
     expect(parseEvent(e).type).toBe("user_input_response");
     expect(UserInputResponseEventSchema.parse(e).answer).toBe("a");
   });
+
+  it("round-trips user_input_cancelled", () => {
+    const e = {
+      type: "user_input_cancelled",
+      session_id: "s1",
+      request_id: "r1",
+      reason: "interrupted",
+    };
+    expect(parseEvent(e).type).toBe("user_input_cancelled");
+    expect(UserInputCancelledEventSchema.parse(e).reason).toBe("interrupted");
+    expect(UserInputCancelledEventSchema.safeParse({ ...e, reason: "unknown" }).success).toBe(false);
+  });
 });
 
 describe("AG-UI event union — existing events", () => {
@@ -145,13 +158,14 @@ describe("AG-UI event union — existing events", () => {
     expect(parseEvent(e).type).toBe("CUSTOM");
   });
 
-  it("round-trips agent_status_update with lastError", () => {
+  it("round-trips agent_status_update with lastError and retry progress", () => {
     const e = {
       type: "agent_status_update",
       name: "librarian",
       status: "error",
       active_run_id: "r1",
       active_tool_executions: ["t1"],
+      retry: { attempt: 2, maxAttempts: 5, delayMs: 4_000 },
       last_error: { message: "x", timestamp: "t", consecutive_count: 2 },
     };
     expect(parseEvent(e).type).toBe("agent_status_update");
@@ -180,9 +194,9 @@ describe("discriminated union behavior", () => {
     expect(safeParseEvent(null).success).toBe(false);
   });
 
-  it("AG_UI_EVENT_TYPES has 22 entries matching the union", () => {
-    // 22 type strings (CUSTOM is the shared channel for session_state etc.)
-    expect(new Set(AG_UI_EVENT_TYPES).size).toBe(22);
+  it("AG_UI_EVENT_TYPES has 23 entries matching the union", () => {
+    // 23 type strings (CUSTOM is the shared channel for session_state etc.)
+    expect(new Set(AG_UI_EVENT_TYPES).size).toBe(23);
     // Every catalogued type parses with a minimal-ish payload via the union's
     // option set: spot check that each is a recognized discriminator.
     const optionTypes = new Set(

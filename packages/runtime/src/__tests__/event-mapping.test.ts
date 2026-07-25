@@ -145,15 +145,34 @@ describe("event mapping (Pi -> AG-UI via parseEvent)", () => {
     it("builds a valid user_input_request event", () => {
       const e = ev.userInputRequest(
         { sessionId: "s1", runId: "run_1" },
-        { request_id: "req_1", agent: "principal", question: "Pick one", options: ["a", "b"], allow_free_text: true },
+        {
+          request_id: "req_1",
+          agent: "principal",
+          question: "Pick one",
+          options: ["a", "b"],
+          allow_free_text: true,
+          timeout_sec: 300,
+        },
       );
       const parsed = parseEvent(e); // throws if invalid against the protocol union
       expect(parsed.type).toBe("user_input_request");
       expect((parsed as any).request_id).toBe("req_1");
       expect((parsed as any).question).toBe("Pick one");
       expect((parsed as any).options).toEqual(["a", "b"]);
+      expect((parsed as any).timeout_sec).toBe(300);
       expect((parsed as any).session_id).toBe("s1");
     });
+  });
+
+  it("builds a valid user_input_cancelled terminal event", () => {
+    const event = ev.userInputCancelled(
+      { sessionId: "s1", runId: "run_1" },
+      { request_id: "req_1", reason: "interrupted" },
+    );
+    const parsed = parseEvent(event);
+    expect(parsed.type).toBe("user_input_cancelled");
+    expect((parsed as any).request_id).toBe("req_1");
+    expect((parsed as any).reason).toBe("interrupted");
   });
 
   it("maps auto_retry failure to a system_message and error status", async () => {
@@ -169,6 +188,71 @@ describe("event mapping (Pi -> AG-UI via parseEvent)", () => {
     const sys = captured.filter((e) => e.type === "system_message");
     expect(sys.length).toBeGreaterThan(0);
     expect(agent.status).toBe("error");
+  });
+
+  it("keeps transient retry attempts out of error bubbles and exposes live retry state", async () => {
+    const bus = new EventBus();
+    const captured: AgUiEvent[] = [];
+    bus.subscribe((e) => captured.push(e));
+    let listener: ((event: any) => void) | undefined;
+    const session = {
+      sessionId: "s-retry",
+      isStreaming: false,
+      subscribe(next: (event: any) => void) {
+        listener = next;
+        return () => {};
+      },
+      async prompt() {
+        listener?.({ type: "message_start", message: { role: "assistant", content: [] } });
+        listener?.({
+          type: "message_end",
+          message: { role: "assistant", content: [], stopReason: "error", errorMessage: "503 unavailable" },
+        });
+        listener?.({
+          type: "auto_retry_start",
+          attempt: 1,
+          maxAttempts: 5,
+          delayMs: 2_000,
+          errorMessage: "503 unavailable",
+        });
+        listener?.({ type: "message_start", message: { role: "assistant", content: [] } });
+        listener?.({
+          type: "message_update",
+          message: { role: "assistant", content: [] },
+          assistantMessageEvent: { type: "text_delta", delta: "recovered" },
+        });
+        listener?.({
+          type: "message_end",
+          message: { role: "assistant", content: [{ type: "text", text: "recovered" }], stopReason: "stop" },
+        });
+        listener?.({ type: "auto_retry_end", success: true, attempt: 1 });
+      },
+      async abort() {},
+      dispose() {},
+    };
+    const agent = new MasAgent({
+      sessionId: "s-retry",
+      name: "principal",
+      role: "principal",
+      session,
+      bus,
+    });
+
+    await agent.prompt("hello");
+
+    for (const event of captured) expect(() => parseEvent(event)).not.toThrow();
+    const retry = captured.find(
+      (event) =>
+        event.type === "agent_status_update" &&
+        (event as unknown as { retry?: { attempt: number } }).retry?.attempt === 1,
+    );
+    expect(retry).toBeDefined();
+    expect(
+      captured.filter(
+        (event) => event.type === "system_message" && (event as any).level === "error",
+      ),
+    ).toHaveLength(0);
+    expect(agent.status).toBe("idle");
   });
 
   // Pi's compaction lifecycle used to be silently suppressed. It now surfaces on

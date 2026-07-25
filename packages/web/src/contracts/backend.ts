@@ -246,8 +246,12 @@ export interface AskUserView {
   options?: string[];
   allowFreeText?: boolean;
   timeoutSec?: number;
+  /** Explicit lifecycle state; old replay data defaults to pending. */
+  status?: "pending" | "submitting" | "answered" | "cancelled";
   /** Set once the user has answered, so the card renders as resolved. */
   answer?: string;
+  /** Why a request became unavailable without an answer. */
+  cancellationReason?: "interrupted" | "evicted" | "restored" | "expired" | "agent_destroyed" | "stale";
 }
 
 /** View-model for an auto-retry indicator, surfaced from Pi `auto_retry_start`. */
@@ -899,13 +903,21 @@ export function normalizeSessionState(rawValue: unknown): SessionStateSnapshot {
   const agentsRaw = Array.isArray(camelized.agents) ? camelized.agents : [];
   const agents: AgentStatus[] = agentsRaw.map((entry) => {
     const a = asDict(entry);
-    return {
+    const retry = asDict(a.retry);
+    const attempt = optionalNumber(retry.attempt);
+    const maxAttempts = optionalNumber(retry.maxAttempts);
+    const delayMs = optionalNumber(retry.delayMs);
+    const normalized: AgentStatus = {
       name: stringValue(a.name),
       status: stringValue(a.status, "idle"),
       task: stringValue(a.task, ""),
       updatedAt: optionalString(a.updatedAt),
       alive: typeof a.alive === "boolean" ? a.alive : undefined,
     };
+    if (attempt !== undefined && maxAttempts !== undefined && delayMs !== undefined) {
+      normalized.retry = { attempt, maxAttempts, delayMs };
+    }
+    return normalized;
   });
   const subagentsRaw = Array.isArray(camelized.subagents) ? camelized.subagents : [];
   const subagents: SubagentStatus[] = subagentsRaw.map((entry) => {

@@ -1,17 +1,35 @@
 {
   "name": "@brainpilot/plugin-sdk",
-  "version": "0.1.0",
-  "engines": { "node": ">=22" },
+  "version": "0.1.1",
+  "engines": {
+    "node": ">=22"
+  },
   "license": "AGPL-3.0-only",
   "type": "module",
   "description": "Stable manifest, Preview RPC, validation, and packaging SDK for BrainPilot plugins",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "files": ["dist", "!dist/**/*.test.*", "README.md"],
+  "files": [
+    "dist",
+    "!dist/**/*.test.*",
+    "README.md"
+  ],
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-    "./node": { "types": "./dist/node.d.ts", "default": "./dist/node.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    }
   },
-  "scripts": { "build": "tsc -b", "typecheck": "tsc -b", "test": "vitest run" },
-  "publishConfig": { "access": "public" }
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
+    "test": "vitest run"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@brainpilot/backend-core",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "engines": {
     "node": ">=22"
   },
@@ -38,11 +38,11 @@
     "start": "node ./dist/server.js"
   },
   "dependencies": {
-    "@brainpilot/plugin-sdk": "^0.1.0",
-    "@brainpilot/protocol": "^0.1.0",
-    "@brainpilot/runtime": "^0.1.0",
-    "@hono/node-server": "^1.13.0",
-    "hono": "^4.6.0"
+    "@brainpilot/plugin-sdk": "^0.1.1",
+    "@brainpilot/protocol": "^0.1.1",
+    "@brainpilot/runtime": "^0.1.1",
+    "@hono/node-server": "^2.0.10",
+    "hono": "^4.12.32"
   },
   "optionalDependencies": {
     "dockerode": "^4.0.0"
