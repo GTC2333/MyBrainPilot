@@ -94,6 +94,13 @@ describe("personas", () => {
     expect(PERSONAS.auditor).toContain("submit_audit_report");
   });
 
+  it("trace may curate multiple explicit scientific units from one event", () => {
+    const trace = PERSONAS.trace!;
+    expect(trace).toContain("zero, one, or multiple node mutations");
+    expect(trace).toContain("multiple independently meaningful");
+    expect(trace).toContain("never split a");
+  });
+
   it("principal persona treats audit as asynchronous and user-gated", () => {
     const p = PERSONAS.principal!;
     expect(p).toContain("Optional independent audit");

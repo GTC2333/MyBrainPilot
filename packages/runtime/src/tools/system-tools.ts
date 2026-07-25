@@ -476,20 +476,23 @@ export function createRecordTraceTool(deps: ToolDeps): SystemTool {
 export function createTraceNodeTool(deps: ToolDeps): SystemTool {
   return {
     name: "create_trace_node",
-    description: "Create a node in the Graph of Trace.",
+    description:
+      "Create one new active Graph of Trace node only when the current host-bound record represents a distinct, durable scientific unit that is not already in the active graph. " +
+      "Do not create nodes for coordination, delegation, progress, presentation, reformatting, or repetition. The Host attaches the current source record and checkpoint automatically. " +
+      "One Trace Event may call this tool more than once only when it explicitly contains multiple independently meaningful scientific units with enough content to describe each accurately.",
     parameters: {
       type: "object",
       properties: {
-        title: { type: "string" },
-        type: { type: "string" },
+        title: { type: "string", description: "Concise name of the scientific result, decision, analysis, artifact, or conclusion; not an activity-log title." },
+        type: { type: "string", description: "Optional short presentation label; do not invent a complex ontology." },
         status: { type: "string", enum: ["completed", "failed"] },
-        description: { type: "string" },
-        confidence: { type: "string", enum: ["low", "medium", "high"] },
-        confidence_reason: { type: "string", description: "Why current records and evidence support this confidence." },
+        description: { type: "string", description: "What was scientifically decided, measured, produced, observed, or concluded." },
+        confidence: { type: "string", enum: ["low", "medium", "high"], description: "Strength of support from accessible records and evidence, not task success or writing detail." },
+        confidence_reason: { type: "string", description: "Name the concrete supporting records/evidence and their limitations; specificity alone does not justify high confidence." },
         parent_candidates: {
           type: "array",
           items: { type: "object", properties: { node_id: { type: "string" }, reason: { type: "string" } }, required: ["node_id", "reason"] },
-          description: "Possible causal upstream nodes. Trace proposes; Auditor confirms.",
+          description: "Direct epistemic or computational prerequisites actually consumed by this node. Chronology, delegation, topic similarity, and checkpoint ancestry are insufficient. Trace proposes; Auditor confirms.",
         },
         artifact_inputs: { type: "array", items: { type: "object", properties: { path: { type: "string" }, type: { type: "string" }, producer_node_id: { type: "string" } }, required: ["path"] } },
         artifact_outputs: { type: "array", items: { type: "object", properties: { path: { type: "string" }, type: { type: "string" }, blob_hash: { type: "string" } }, required: ["path"] } },
@@ -533,22 +536,26 @@ export function createTraceNodeTool(deps: ToolDeps): SystemTool {
 export function createUpdateTraceNodeTool(deps: ToolDeps): SystemTool {
   return {
     name: "update_trace_node",
-    description: "Update fields of an existing trace node.",
+    description:
+      "Update exactly one existing active Trace node only when the current host-bound record belongs to the same scientific unit and adds evidence, results, a correction, or a meaningful status change. " +
+      "Read the target node first and preserve its valid existing content when supplying replacement text. Do not update merely to rephrase, translate, format, present, or repeat it. " +
+      "The Host attaches the current record and checkpoint automatically; revoked nodes cannot be reused, and confidence must be re-evaluated on every substantive update.",
     parameters: {
       type: "object",
       properties: {
-        node_id: { type: "string" },
-        title: { type: "string" },
-        description: { type: "string" },
+        node_id: { type: "string", description: "Active node representing the exact same scientific unit. Inspect it with get_trace_node before updating." },
+        title: { type: "string", description: "Supply only when the existing title is inaccurate or the same scientific unit now has a clearer stable name." },
+        description: { type: "string", description: "Complete merged scientific description preserving valid prior content; this replaces the stored description." },
         status: { type: "string", enum: ["completed", "failed"] },
         summary: { type: "string" },
         content: { type: "string" },
-        confidence: { type: "string", enum: ["low", "medium", "high"] },
-        confidence_reason: { type: "string", description: "Required re-evaluation after every node update, even if unchanged." },
+        confidence: { type: "string", enum: ["low", "medium", "high"], description: "Re-evaluated strength of support after incorporating the current record." },
+        confidence_reason: { type: "string", description: "Required concrete re-evaluation after every node update, even when the level is unchanged." },
         artifact_outputs: { type: "array", items: { type: "object", properties: { path: { type: "string" }, type: { type: "string" } }, required: ["path"] } },
         parent_candidates: {
           type: "array",
           items: { type: "object", properties: { node_id: { type: "string" }, reason: { type: "string" } }, required: ["node_id", "reason"] },
+          description: "New direct epistemic or computational prerequisites revealed by this update; never infer them from chronology or checkpoint order.",
         },
       },
       required: ["node_id", "confidence", "confidence_reason"],
@@ -777,6 +784,62 @@ export function createGetTraceNeighborhoodTool(deps: ToolDeps): SystemTool {
   };
 }
 
+/** Auditor-only discovery surface for outstanding node and parent reviews. */
+export function createListPendingTraceReviewsTool(deps: ToolDeps): SystemTool {
+  return {
+    name: "list_pending_trace_reviews",
+    description:
+      "List active Trace nodes whose node review is unreviewed and causal parent candidates that still need a conclusion. " +
+      "This is read-only and does not bind or change the current audit target.",
+    parameters: {
+      type: "object",
+      properties: {
+        limit: { type: "number", minimum: 1, maximum: 100, description: "Maximum combined pending targets to return." },
+      },
+    },
+    execute: async (params) => {
+      const limit = typeof params.limit === "number"
+        ? Math.max(1, Math.min(100, Math.trunc(params.limit)))
+        : 50;
+      const targets = deps.trace.listPendingAuditTargets();
+      const selected = targets.slice(0, limit);
+      const nodes: Array<Record<string, unknown>> = [];
+      const parentRelations: Array<Record<string, unknown>> = [];
+      for (const target of selected) {
+        const node = deps.trace.getNodeV2(target.nodeId);
+        if (!node) continue;
+        if (!target.parentNodeId) {
+          nodes.push({
+            nodeId: node.id,
+            title: node.title,
+            updatedAt: node.updatedAt,
+            reviewConclusion: node.reviewConclusion,
+            ...(node.confidence ? { confidence: node.confidence } : {}),
+          });
+          continue;
+        }
+        const parent = deps.trace.getNodeV2(target.parentNodeId);
+        const relation = node.parents.find((item) => item.nodeId === target.parentNodeId);
+        parentRelations.push({
+          nodeId: node.id,
+          title: node.title,
+          parentNodeId: target.parentNodeId,
+          ...(parent ? { parentTitle: parent.title } : {}),
+          conclusion: relation?.conclusion ?? "candidate",
+          ...(relation?.reason ? { reason: relation.reason } : {}),
+        });
+      }
+      return ok(cappedJson({
+        nodes,
+        parentRelations,
+        total: targets.length,
+        returned: selected.length,
+        truncated: targets.length > selected.length,
+      }));
+    },
+  };
+}
+
 export function createSearchTraceTool(deps: ToolDeps): SystemTool {
   return {
     name: "search_trace",
@@ -925,6 +988,7 @@ export function allSystemTools(
     createGetTraceGraphTool(deps),
     createGetTraceNodeTool(deps),
     createGetTraceNeighborhoodTool(deps),
+    createListPendingTraceReviewsTool(deps),
     // Temporarily disabled: the current substring matcher is not reliable
     // enough to expose as an Agent tool. Keep the implementation above so it
     // can be re-enabled after tokenized/ranked search is implemented.
@@ -1007,6 +1071,7 @@ export const AGENT_TOOL_CONFIG: Record<string, string[]> = {
   // Auditor gets bounded Trace readers and one review-only mutation tool.
   auditor: [
     "send_message",
+    "list_pending_trace_reviews",
     "get_trace_node",
     "get_trace_neighborhood",
     // "search_trace", // temporarily disabled; see allSystemTools above

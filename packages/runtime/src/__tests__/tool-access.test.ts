@@ -189,6 +189,7 @@ describe("tool access control (§9)", () => {
     expect(names.sort()).toEqual(
       [
         "send_message",
+        "list_pending_trace_reviews",
         "get_trace_node",
         "get_trace_neighborhood",
         "get_trace_diff",
@@ -218,6 +219,24 @@ describe("tool access control (§9)", () => {
     expect(a).not.toContain("edit");
   });
 
+  it("lets Auditor list pending node and parent reviews without binding them", async () => {
+    const d = deps("auditor");
+    const parent = d.trace.createNode({ title: "Evidence" });
+    const child = d.trace.createNode({ title: "Conclusion" });
+    d.trace.review(parent.id, "approve", "supported", { type: "agent", name: "auditor" });
+    d.trace.proposeCausalParent(child.id, parent.id, "Conclusion consumes the evidence.", { type: "agent", name: "trace" });
+
+    const tool = systemToolsForRole("expert", "auditor", d)
+      .find((item) => item.name === "list_pending_trace_reviews")!;
+    const result = await tool.execute({});
+    const text = result.content.map((item) => item.text).join("");
+
+    expect(text).toContain('"title": "Conclusion"');
+    expect(text).toContain('"parentTitle": "Evidence"');
+    expect(text).toContain('"conclusion": "candidate"');
+    expect(d.currentTraceAuditTarget).toBeUndefined();
+  });
+
   it("binds Auditor review targets in the Host and stores reports without messaging PI", async () => {
     const d = deps("auditor");
     const node = d.trace.createNode({ title: "Conclusion", confidence: "medium", confidenceReason: "One result file." });
@@ -239,6 +258,10 @@ describe("tool access control (§9)", () => {
   it("requires confidence and a reason on every Trace create/update", async () => {
     const d = deps("trace");
     const tools = new Map(systemToolsForRole("trace", "trace", d).map((tool) => [tool.name, tool]));
+    expect(tools.get("create_trace_node")!.description).toContain("distinct, durable scientific unit");
+    expect(tools.get("create_trace_node")!.description).toContain("more than once");
+    expect(tools.get("update_trace_node")!.description).toContain("same scientific unit");
+    expect(tools.get("update_trace_node")!.description).toContain("Read the target node first");
     expect((await tools.get("create_trace_node")!.execute({ title: "Missing confidence" })).isError).toBe(true);
     const created = await tools.get("create_trace_node")!.execute({ title: "Ablation", confidence: "medium", confidence_reason: "One complete seed." });
     expect(created.isError).not.toBe(true);

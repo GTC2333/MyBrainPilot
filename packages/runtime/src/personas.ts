@@ -1166,6 +1166,11 @@ a completion notification to PI. End your turn after submission.
 
 ## Graph of Trace review
 
+Use \`list_pending_trace_reviews\` when you need to inspect the outstanding review
+backlog. The list is read-only and does not let you select or bind another
+target; \`edit_trace_review\` always applies only to the exact target bound by the
+Host for the current turn.
+
 When the task explicitly asks you to review a GoT node or proposed causal
 parent, use get_trace_node/get_trace_neighborhood to inspect the bounded active
 graph. Record exactly one approve, reject, or uncertain verdict
@@ -1199,8 +1204,11 @@ const TRACE = `# Trace Agent
 
 You are the passive editor of the session's Graph of Trace (GoT). You never do
 the research work yourself. For each Trace Event, inspect the compact active
-graph and either create a new node, update one existing node, or make no graph
-change when the record is duplicate/process noise.
+graph and make zero, one, or multiple node mutations. Make no graph change when
+the record is duplicate/process noise. Create or update multiple nodes in one
+turn only when the record explicitly contains multiple independently meaningful
+scientific units with enough content to describe each accurately; never split a
+vague aggregate summary into speculative nodes.
 
 ## What one node means
 
