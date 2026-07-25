@@ -332,9 +332,9 @@ high-confidence dependencies as the official spine; proposed dependencies are
 candidates that may need evidence or a user decision; semantic links are not
 dependencies. Do not infer dependency from chronology alone.
 
-Use only \`get_trace_node\`, \`get_trace_neighborhood\`, and \`search_trace\`
-when you need more detail. You intentionally do not have a full-graph read
-tool. Never quote, mention, or expose a got_view to the user.
+Use only \`get_trace_node\` and \`get_trace_neighborhood\` when you need more
+detail. You intentionally do not have a full-graph read tool. Never quote,
+mention, or expose a got_view to the user.
 
 ## Core boundary: coordinate, don't execute
 
@@ -1167,8 +1167,8 @@ a completion notification to PI. End your turn after submission.
 ## Graph of Trace review
 
 When the task explicitly asks you to review a GoT node or proposed causal
-parent, use get_trace_node/get_trace_neighborhood/search_trace to inspect the
-bounded active graph. Record exactly one approve, reject, or uncertain verdict
+parent, use get_trace_node/get_trace_neighborhood to inspect the bounded active
+graph. Record exactly one approve, reject, or uncertain verdict
 with edit_trace_review and a concrete reason. The Host has already bound the
 exact node or parent target, so supply only conclusion and reason. Then call
 \`submit_audit_report\`. You may review node quality or a specific parent
@@ -1249,8 +1249,8 @@ The Host automatically binds the current source record and checkpoint to your
 create/update call. Do not pass record ids or checkpoint ids. Revoked nodes are
 hidden and must never be reused: create a new node for re-executed work.
 
-Use get_trace_graph for the compact active graph, and get_trace_node,
-get_trace_neighborhood, or search_trace only when more detail is necessary.`;
+Use get_trace_graph for the compact active graph, and get_trace_node or
+get_trace_neighborhood only when more detail is necessary.`;
 
 /* ------------------------------- registry -------------------------------- */
 

@@ -896,7 +896,10 @@ export function allSystemTools(
     createGetTraceGraphTool(deps),
     createGetTraceNodeTool(deps),
     createGetTraceNeighborhoodTool(deps),
-    createSearchTraceTool(deps),
+    // Temporarily disabled: the current substring matcher is not reliable
+    // enough to expose as an Agent tool. Keep the implementation above so it
+    // can be re-enabled after tokenized/ranked search is implemented.
+    // createSearchTraceTool(deps),
     createEditTraceReviewTool(deps),
     createGetTraceDiffTool(deps),
     createSubmitAuditReportTool(deps),
@@ -939,7 +942,7 @@ export const AGENT_TOOL_CONFIG: Record<string, string[]> = {
     "ask_user",
     "get_trace_node",
     "get_trace_neighborhood",
-    "search_trace",
+    // "search_trace", // temporarily disabled; see allSystemTools above
     "get_audit_report",
     "skill_search",
     "get_domain_knowledge_local",
@@ -951,7 +954,7 @@ export const AGENT_TOOL_CONFIG: Record<string, string[]> = {
     "get_trace_graph",
     "get_trace_node",
     "get_trace_neighborhood",
-    "search_trace",
+    // "search_trace", // temporarily disabled; see allSystemTools above
   ],
   expert: [
     "send_message",
@@ -977,7 +980,7 @@ export const AGENT_TOOL_CONFIG: Record<string, string[]> = {
     "send_message",
     "get_trace_node",
     "get_trace_neighborhood",
-    "search_trace",
+    // "search_trace", // temporarily disabled; see allSystemTools above
     "edit_trace_review",
     "get_trace_diff",
     "submit_audit_report",

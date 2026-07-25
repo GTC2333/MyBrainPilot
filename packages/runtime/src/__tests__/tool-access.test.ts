@@ -33,7 +33,6 @@ const TRACE_V2_TOOLS = [
   "get_trace_graph",
   "get_trace_neighborhood",
   "get_trace_node",
-  "search_trace",
   "update_trace_node",
 ].sort();
 
@@ -42,8 +41,9 @@ describe("tool access control (§9)", () => {
     const names = systemToolNamesForRole("principal", "principal");
     expect(names).toEqual(expect.arrayContaining([
       "send_message", "create_agent", "destroy_agent", "record_trace",
-      "get_trace_node", "get_trace_neighborhood", "search_trace",
+      "get_trace_node", "get_trace_neighborhood",
     ]));
+    expect(names).not.toContain("search_trace");
     expect(names).not.toContain("create_trace_node");
     expect(names).not.toContain("get_trace_graph");
   });
@@ -112,8 +112,9 @@ describe("tool access control (§9)", () => {
     const node = d.trace.createNode({ title: "large report", summary: "x".repeat(20_000) });
     const tools = systemToolsForRole("principal", "principal", d);
     expect(tools.map((tool) => tool.name)).toEqual(expect.arrayContaining([
-      "get_trace_node", "get_trace_neighborhood", "search_trace",
+      "get_trace_node", "get_trace_neighborhood",
     ]));
+    expect(tools.map((tool) => tool.name)).not.toContain("search_trace");
     expect(tools.map((tool) => tool.name)).not.toContain("get_trace_graph");
     const read = tools.find((tool) => tool.name === "get_trace_node")!;
     const result = await read.execute({ node_id: node.id });
@@ -164,7 +165,6 @@ describe("tool access control (§9)", () => {
         "send_message",
         "get_trace_node",
         "get_trace_neighborhood",
-        "search_trace",
         "get_trace_diff",
         "edit_trace_review",
         "submit_audit_report",
@@ -275,7 +275,6 @@ describe("tool toggles", () => {
       "get_trace_neighborhood",
       "get_trace_node",
       "record_trace",
-      "search_trace",
       "send_message",
     ].sort());
   });

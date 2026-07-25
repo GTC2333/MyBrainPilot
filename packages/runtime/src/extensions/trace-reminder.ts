@@ -106,10 +106,6 @@ const PI_ALLOWED_TOOLS = new Set([
   "get_trace_graph",
   "get_trace_node",
   "get_trace_neighborhood",
-  "search_trace",
-  "get_trace_node",
-  "get_trace_neighborhood",
-  "search_trace",
 ]);
 
 /**
