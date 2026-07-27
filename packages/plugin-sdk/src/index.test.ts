@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isBrainPilotVersionCompatible, isPreviewPluginMessage, parsePluginManifest, previewerExtensions } from "./index.js";
+import { isBrainPilotVersionCompatible, isBrainPilotVersionRange, isPreviewPluginMessage, parsePluginManifest, parsePublishablePluginManifest, previewerExtensions } from "./index.js";
 
 const base = { id: "org.example.viewer", version: "1.0.0", apiVersion: "1", displayName: "Viewer", description: "Example" };
 
@@ -20,5 +20,9 @@ describe("plugin SDK compatibility", () => {
     expect(isPreviewPluginMessage({ type: "preview/ready", rpcVersion: "2", token: "x" })).toBe(false);
     expect(isBrainPilotVersionCompatible(">=0.1.0 <1.0.0", "0.2.0")).toBe(true);
     expect(isBrainPilotVersionCompatible(">=0.2.0", "0.1.0")).toBe(false);
+    expect(isBrainPilotVersionRange(">=0.1.1 <0.2.0")).toBe(true);
+    expect(isBrainPilotVersionRange("latest")).toBe(false);
+    expect(parsePublishablePluginManifest(base)).toBeNull();
+    expect(parsePublishablePluginManifest({ ...base, engines: { brainpilot: ">=0.1.1 <0.2.0" } })).not.toBeNull();
   });
 });

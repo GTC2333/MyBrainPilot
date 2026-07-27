@@ -5,6 +5,7 @@ import { useSandbox } from "../../contexts/SandboxContext";
 import { DRAFT_SESSION_ID, useSessions } from "../../contexts/SessionContext";
 import { useTurnTimer } from "../../contexts/useTurnTimer";
 import { draftStore } from "../../contexts/draftStore";
+import { FILE_CONTEXT_EVENT, fileContextPrompt, type FileContextRef } from "../../contexts/fileContext";
 import { applyMessageFilters } from "../../contexts/messageFilters";
 import { runningToastLabel } from "../../contexts/runningToast";
 import { useT } from "../../i18n/useT";
@@ -73,6 +74,8 @@ export function PromptComposer({ onOpenProviderSettings }: PromptComposerProps =
   // left tool cluster, not the send cluster guarded by composerSendTools.test.)
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [attachments, setAttachments] = useState<string[]>([]);
+  const [fileContexts, setFileContexts] = useState<FileContextRef[]>([]);
+  const [fileContextEnabled, setFileContextEnabled] = useState(false);
   // #305: replace boolean busy with full progress UI state; null = idle.
   const [uploadState, setUploadState] = useState<ComposerUploadState | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
@@ -390,6 +393,26 @@ export function PromptComposer({ onOpenProviderSettings }: PromptComposerProps =
 
   const sessionId = currentSession?.id ?? (isDraft ? DRAFT_SESSION_ID : null);
 
+  useEffect(() => {
+    let cancelled = false;
+    void api.plugins.fileContextEnabled().then((enabled) => { if (!cancelled) setFileContextEnabled(enabled); }).catch(() => { if (!cancelled) setFileContextEnabled(false); });
+    return () => { cancelled = true; };
+  }, [currentSession?.id]);
+
+  useEffect(() => {
+    const add = (event: Event) => {
+      if (!fileContextEnabled) return;
+      const detail = (event as CustomEvent<FileContextRef>).detail;
+      if (!detail?.path || !detail.name) return;
+      setFileContexts((current) => {
+        const withoutSame = current.filter((item) => item.path !== detail.path);
+        return [...withoutSame, detail];
+      });
+    };
+    window.addEventListener(FILE_CONTEXT_EVENT, add);
+    return () => window.removeEventListener(FILE_CONTEXT_EVENT, add);
+  }, [fileContextEnabled]);
+
   // #99: whole-turn timer — spans user input → every agent finished (runState
   // settles false), debounced against hook/system re-wakes.
   const turnTiming = useTurnTimer({ runActive, resetKey: currentSession?.id ?? null });
@@ -398,7 +421,7 @@ export function PromptComposer({ onOpenProviderSettings }: PromptComposerProps =
     event.preventDefault();
     if (!sessionId) return;
     const content = draftStore.get(sessionId).trim();
-    if (!content || !canSend) {
+    if ((!content && fileContexts.length === 0) || !canSend) {
       return;
     }
     draftStore.set(sessionId, "");
@@ -407,10 +430,13 @@ export function PromptComposer({ onOpenProviderSettings }: PromptComposerProps =
     const notice =
       attachments.length > 0 ? `${t("chat.upload.notice", { names: attachments.join(", ") })}\n\n` : "";
     const sentAttachments = attachments;
+    const sentContexts = fileContexts;
     if (attachments.length > 0) setAttachments([]);
+    if (fileContexts.length > 0) setFileContexts([]);
     // Carry the chosen provider/model so a freshly-created session records its
     // per-session selection (no-op for an already-running session).
-    const ok = await sendPrompt(`${notice}${content}`, {
+    const contextNotice = sentContexts.length ? `The user explicitly refers to the following workspace file(s). Read only what is needed; honor any focus metadata.\n${fileContextPrompt(sentContexts)}\n\n` : "";
+    const ok = await sendPrompt(`${contextNotice}${notice}${content || "Please inspect the referenced file."}`, {
       providerId: activeProvider?.id,
       modelId: selectedModel || undefined,
     });
@@ -424,6 +450,7 @@ export function PromptComposer({ onOpenProviderSettings }: PromptComposerProps =
       if (sentAttachments.length > 0) {
         setAttachments((prev) => (prev.length === 0 ? sentAttachments : prev));
       }
+      if (sentContexts.length > 0) setFileContexts((current) => current.length ? current : sentContexts);
     }
   };
 
@@ -559,7 +586,9 @@ export function PromptComposer({ onOpenProviderSettings }: PromptComposerProps =
             onSubmit={(requestId, answer) => void respondToInput(requestId, answer)}
           />
         ) : (
-        <form className="composer" aria-label={t("chat.aria.newPrompt")} onSubmit={handleSubmit}>
+        <form className="composer" aria-label={t("chat.aria.newPrompt")} onSubmit={handleSubmit}
+          onDragOver={(event) => { if (fileContextEnabled && event.dataTransfer.types.includes("application/x-brainpilot-file-context")) event.preventDefault(); }}
+          onDrop={(event) => { const raw = event.dataTransfer.getData("application/x-brainpilot-file-context"); if (!raw || !fileContextEnabled) return; event.preventDefault(); try { window.dispatchEvent(new CustomEvent(FILE_CONTEXT_EVENT, { detail: JSON.parse(raw) })); } catch { /* ignore malformed external drops */ } }}>
           <ComposerInput
             sessionId={sessionId}
             placeholder={composerPlaceholder}
@@ -567,7 +596,7 @@ export function PromptComposer({ onOpenProviderSettings }: PromptComposerProps =
             mentionSources={mentionSources}
           />
 
-          {attachments.length > 0 || uploadState ? (
+          {attachments.length > 0 || fileContexts.length > 0 || uploadState ? (
             <div className="composer__attachments" aria-label={t("chat.aria.attachFile")}>
               <span className="composer__attachments-label">
                 <Paperclip size={11} />
@@ -585,6 +614,12 @@ export function PromptComposer({ onOpenProviderSettings }: PromptComposerProps =
                   >
                     <X size={12} />
                   </button>
+                </span>
+              ))}
+              {fileContexts.map((ref) => (
+                <span className="composer__chip composer__chip--attachment" key={ref.path} title={ref.path}>
+                  <Paperclip size={12} /><span className="composer__chip-name">{ref.name}{ref.focus ? " · 当前视图" : ""}</span>
+                  <button type="button" className="composer__chip-remove" aria-label="移除文件引用" onClick={() => setFileContexts((prev) => prev.filter((item) => item.path !== ref.path))}><X size={12} /></button>
                 </span>
               ))}
               {uploadState ? (

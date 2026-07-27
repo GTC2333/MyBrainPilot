@@ -63,6 +63,7 @@ import {
 import { computeKbInventory } from "./kb-inventory.js";
 import {
   installPlugin,
+  isFileContextBridgeEnabled,
   listInstalledPlugins,
   listMarketplace,
   listPluginUpdates,
@@ -450,6 +451,7 @@ export function createApp(options: CreateAppOptions): Hono {
   api.get("/plugins/updates", async (c) => c.json(await listPluginUpdates(dataDir)));
   api.get("/plugins/enabled-previewers", async (c) => c.json(await listEnabledPreviewers(dataDir)));
   api.get("/plugins/enabled-apps", async (c) => c.json(await listEnabledPluginApps(dataDir)));
+  api.get("/plugins/file-context-enabled", async (c) => c.json({ enabled: await isFileContextBridgeEnabled(dataDir) }));
   api.get("/plugins/:id/:version/ui", async (c) => {
     const html = await readEnabledPluginUi(dataDir, c.req.param("id"), c.req.param("version"));
     if (html === null) return c.json({ error: "enabled plugin UI not found" }, 404);
@@ -496,9 +498,13 @@ export function createApp(options: CreateAppOptions): Hono {
   api.put("/plugins/:id/enabled", async (c) => {
     const body = await safeJson(c);
     if (typeof body.enabled !== "boolean") return c.json({ error: "enabled must be boolean" }, 400);
-    const installed = await setPluginEnabled(dataDir, c.req.param("id"), body.enabled);
-    if (!installed) return c.json({ error: "plugin not installed" }, 404);
-    return c.json(installed);
+    try {
+      const installed = await setPluginEnabled(dataDir, c.req.param("id"), body.enabled);
+      if (!installed) return c.json({ error: "plugin not installed" }, 404);
+      return c.json(installed);
+    } catch (error) {
+      return c.json({ error: (error as Error).message }, 400);
+    }
   });
   api.post("/plugins/:id/update", async (c) => {
     try {

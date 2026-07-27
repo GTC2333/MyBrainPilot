@@ -142,6 +142,12 @@ export function parsePluginManifest(value: unknown): PluginManifest | null {
   return { id, version, apiVersion: PLUGIN_API_VERSION, displayName: displayName.trim(), description: description.trim(), ...(categories ? { categories: [...new Set(categories)] as PluginCategory[] } : {}), ...(kind ? { kind: kind as LegacyPluginKind } : {}), ...(engines ? { engines } : {}), ...(permissions ? { permissions: [...new Set(permissions)] as PluginPermission[] } : {}), ...(contributes ? { contributes } : {}) };
 }
 
+/** Marketplace publication is stricter than legacy installation parsing. */
+export function parsePublishablePluginManifest(value: unknown): PluginManifest | null {
+  const manifest = parsePluginManifest(value);
+  return manifest?.engines?.brainpilot && isBrainPilotVersionRange(manifest.engines.brainpilot) ? manifest : null;
+}
+
 export function isPreviewPluginMessage(value: unknown): value is PreviewPluginToHostMessage {
   if (!object(value) || value.rpcVersion !== PREVIEW_RPC_VERSION || typeof value.token !== "string" || typeof value.type !== "string") return false;
   return value.type === "preview/ready" || value.type === "preview/rendered" || value.type === "preview/error" || value.type === "preview/resize";
@@ -159,11 +165,17 @@ function compareVersion(left: string, right: string): number {
   return 0;
 }
 
+const ENGINE_RANGE_CLAUSE = /^(>=|<=|>|<|=|\^|~)?(\d+\.\d+\.\d+)$/;
+
+export function isBrainPilotVersionRange(range: string | undefined): range is string {
+  return Boolean(range?.trim()) && range!.trim().split(/\s+/).every((clause) => ENGINE_RANGE_CLAUSE.test(clause));
+}
+
 /** Minimal engine-range support for exact, >=, >, <=, < and whitespace-AND ranges. */
 export function isBrainPilotVersionCompatible(range: string | undefined, current: string): boolean {
   if (!range?.trim()) return true;
   return range.trim().split(/\s+/).every((clause) => {
-    const match = /^(>=|<=|>|<|=|\^|~)?(\d+\.\d+\.\d+)$/.exec(clause);
+    const match = ENGINE_RANGE_CLAUSE.exec(clause);
     if (!match) return false;
     const operator = match[1] ?? "="; const target = match[2]!; const compared = compareVersion(current, target);
     if (!Number.isFinite(compared)) return false;

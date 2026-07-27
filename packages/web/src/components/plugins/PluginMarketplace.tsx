@@ -106,6 +106,7 @@ export function PluginMarketplace() {
   const selectedInstalled = selectedEntry ? installedById.get(selectedEntry.manifest.id) : undefined;
   const selectedApp = selectedEntry ? appsById.get(selectedEntry.manifest.id) : undefined;
   const selectedUpdate = selectedEntry ? updatesById.get(selectedEntry.manifest.id) : undefined;
+  const selectedCompatibility = selectedInstalled?.compatibility ?? selectedEntry?.compatibility;
 
   useEffect(() => {
     if (!selectedEntry) return;
@@ -213,6 +214,8 @@ export function PluginMarketplace() {
             const installedEntry = installedById.get(entry.manifest.id);
             const app = appsById.get(entry.manifest.id);
             const pluginUpdate = updatesById.get(entry.manifest.id);
+            const compatibility = installedEntry?.compatibility ?? entry.compatibility;
+            const incompatible = !compatibility.compatible;
             const busy = busyPluginId === entry.manifest.id;
             return (
               <article className="plugin-card" key={entry.manifest.id}>
@@ -229,18 +232,18 @@ export function PluginMarketplace() {
                 <p className="plugin-card__description">{entry.manifest.description}</p>
                 <div className="plugin-card__meta">
                   <span>{t("marketplace.publisher", { publisher: entry.publisher, version: entry.manifest.version })}</span>
-                  {installedEntry ? <span className={`plugin-card__state ${pluginUpdate?.updateAvailable ? "is-update" : installedEntry.enabled ? "is-enabled" : ""}`}>
-                    {installedEntry.enabled && !pluginUpdate?.updateAvailable ? <CheckCircle2 size={13} /> : null}{t(pluginUpdate?.updateAvailable ? "marketplace.updateAvailable" : installedEntry.enabled ? "marketplace.enabled" : "marketplace.disabled")}
+                  {installedEntry || incompatible ? <span className={`plugin-card__state ${incompatible ? "is-incompatible" : pluginUpdate?.updateAvailable ? "is-update" : installedEntry?.enabled ? "is-enabled" : ""}`}>
+                    {installedEntry?.enabled && !pluginUpdate?.updateAvailable && !incompatible ? <CheckCircle2 size={13} /> : null}{t(incompatible ? "marketplace.incompatible" : pluginUpdate?.updateAvailable ? "marketplace.updateAvailable" : installedEntry?.enabled ? "marketplace.enabled" : "marketplace.disabled")}
                   </span> : null}
                 </div>
                 <div className="plugin-card__actions">
                   {pluginUpdate?.updateAvailable ? <button className="plugin-card__button" disabled={busy} onClick={() => void update(entry.manifest.id)} type="button">{busy ? <Loader2 className="is-spinning" size={14} /> : null}{t("marketplace.update")}</button> : app ? <button className="plugin-card__button plugin-card__button--ghost" onClick={() => setOpenApp(app)} type="button"><ExternalLink size={14} />{t("marketplace.open")}</button> : null}
                   {installedEntry ? (
-                    <button className={`plugin-card__button ${pluginUpdate?.updateAvailable ? "plugin-card__button--ghost" : ""}`} disabled={busy} onClick={() => void toggle(entry.manifest.id, !installedEntry.enabled)} type="button">
+                    <button className={`plugin-card__button ${pluginUpdate?.updateAvailable ? "plugin-card__button--ghost" : ""}`} disabled={busy || (incompatible && !installedEntry.enabled)} onClick={() => void toggle(entry.manifest.id, !installedEntry.enabled)} type="button">
                       {busy ? <Loader2 className="is-spinning" size={14} /> : null}{t(installedEntry.enabled ? "marketplace.disable" : "marketplace.enable")}
                     </button>
                   ) : (
-                    <button className="plugin-card__button" disabled={busy} onClick={() => void install(entry.manifest.id)} type="button">
+                    <button className="plugin-card__button" disabled={busy || !entry.latestCompatibleVersion} onClick={() => void install(entry.manifest.id)} type="button" title={!entry.latestCompatibleVersion ? t("marketplace.requiresBrainPilot", { range: compatibility.requiredRange ?? "?" }) : undefined}>
                       {busy ? <Loader2 className="is-spinning" size={14} /> : null}{t("marketplace.install")}
                     </button>
                   )}
@@ -271,7 +274,9 @@ export function PluginMarketplace() {
                   <div><dt>{t("marketplace.details.currentVersion")}</dt><dd>{selectedInstalled?.activeVersion ?? t("marketplace.details.notInstalled")}</dd></div>
                   <div><dt>{t("marketplace.details.latestVersion")}</dt><dd>{selectedEntry.manifest.version}</dd></div>
                   <div><dt>{t("marketplace.details.type")}</dt><dd>{t(kindLabelKey(selectedEntry.manifest.kind))}</dd></div>
-                  <div><dt>{t("marketplace.details.status")}</dt><dd>{t(selectedInstalled ? selectedInstalled.enabled ? "marketplace.enabled" : "marketplace.disabled" : "marketplace.details.notInstalled")}</dd></div>
+                  <div><dt>{t("marketplace.details.status")}</dt><dd>{t(selectedCompatibility?.compatible === false ? "marketplace.incompatible" : selectedInstalled ? selectedInstalled.enabled ? "marketplace.enabled" : "marketplace.disabled" : "marketplace.details.notInstalled")}</dd></div>
+                  <div><dt>{t("marketplace.details.compatibility")}</dt><dd>{selectedCompatibility?.requiredRange ?? t("marketplace.compatibilityUndeclared")}</dd></div>
+                  <div><dt>{t("marketplace.currentBrainPilot")}</dt><dd>{selectedCompatibility?.brainpilotVersion ?? "-"} · {t(selectedCompatibility?.compatible === false ? "marketplace.incompatible" : "marketplace.compatible")}</dd></div>
                 </dl>
                 {selectedEntry.manifest.categories?.length ? <section><h3>{t("marketplace.details.categories")}</h3><div className="plugin-detail__chips">{selectedEntry.manifest.categories.map((item) => <span key={item}>{item}</span>)}</div></section> : null}
                 {selectedEntry.manifest.permissions?.length ? <section><h3>{t("marketplace.details.permissions")}</h3><div className="plugin-detail__chips">{selectedEntry.manifest.permissions.map((item) => <span key={item}>{item}</span>)}</div></section> : null}
@@ -281,8 +286,8 @@ export function PluginMarketplace() {
               <footer className="plugin-detail__actions">
                 {selectedApp ? <button className="plugin-card__button plugin-card__button--ghost" onClick={() => { setSelectedPluginId(null); setOpenApp(selectedApp); }} type="button"><ExternalLink size={14} />{t("marketplace.open")}</button> : null}
                 {selectedUpdate?.previousVersion ? <button className="plugin-card__button plugin-card__button--ghost" disabled={busy} onClick={() => void rollback(selectedEntry.manifest.id)} type="button">{t("marketplace.rollback")} · v{selectedUpdate.previousVersion}</button> : null}
-                {selectedInstalled ? <button className="plugin-card__button plugin-card__button--ghost" disabled={busy} onClick={() => void toggle(selectedEntry.manifest.id, !selectedInstalled.enabled)} type="button">{t(selectedInstalled.enabled ? "marketplace.disable" : "marketplace.enable")}</button> : null}
-                {selectedUpdate?.updateAvailable ? <button className="plugin-card__button" disabled={busy} onClick={() => void update(selectedEntry.manifest.id)} type="button">{busy ? <Loader2 className="is-spinning" size={14} /> : null}{t("marketplace.update")} · v{selectedUpdate.latestVersion}</button> : !selectedInstalled ? <button className="plugin-card__button" disabled={busy} onClick={() => void install(selectedEntry.manifest.id)} type="button">{busy ? <Loader2 className="is-spinning" size={14} /> : null}{t("marketplace.install")}</button> : null}
+                {selectedInstalled ? <button className="plugin-card__button plugin-card__button--ghost" disabled={busy || (selectedCompatibility?.compatible === false && !selectedInstalled.enabled)} onClick={() => void toggle(selectedEntry.manifest.id, !selectedInstalled.enabled)} type="button">{t(selectedInstalled.enabled ? "marketplace.disable" : "marketplace.enable")}</button> : null}
+                {selectedUpdate?.updateAvailable ? <button className="plugin-card__button" disabled={busy} onClick={() => void update(selectedEntry.manifest.id)} type="button">{busy ? <Loader2 className="is-spinning" size={14} /> : null}{t("marketplace.update")} · v{selectedUpdate.latestVersion}</button> : !selectedInstalled ? <button className="plugin-card__button" disabled={busy || !selectedEntry.latestCompatibleVersion} onClick={() => void install(selectedEntry.manifest.id)} type="button">{busy ? <Loader2 className="is-spinning" size={14} /> : null}{t("marketplace.install")}</button> : null}
               </footer>
             </section>
           </div>

@@ -31,7 +31,9 @@ Build a controlled extension marketplace that separates Skills, knowledge-base p
 - Added update discovery, atomic update, and rollback APIs. Updates preserve enabled state, keep the immediately previous bundle, switch all contribution discovery to the active manifest, and prune older inactive versions.
 - Published NIfTI Viewer `0.2.0` alongside `0.1.0` as the first official update path; generated static assets receive their release version so update/rollback can be verified in the running viewer.
 - Added marketplace update badges, current/latest version facts, release history, release notes, update action, and rollback action. Settings remains installed-only and intentionally does not become a second update catalogue.
-- Marked the five protocol/demo entries (Skill, knowledge, literature, panel, and workflow) with explicit `status: test` marketplace metadata and a visible “测试插件” badge. NIfTI Viewer remains the only unmarked production-capable built-in example.
+- Marked protocol/demo entries (Skill, knowledge, literature, panel, workflow, and File Context Bridge) with explicit `status: test` marketplace metadata and a visible “测试插件” badge. Neuroscience Data Viewer remains the only unmarked production-capable built-in example.
+- Standardized the monorepo on one lockstep BrainPilot version for plugin compatibility. New publishable manifests require `engines.brainpilot`; marketplace and Settings expose the required range and current version, and incompatible installed plugins remain on disk but are excluded from all contribution hosts.
+- Replaced the original single-file, three-level Skill projection with an atomic complete-directory projection at `skills-router/99_Marketplace_<plugin-id>/<skill-id>/`. Disable detaches and deletes only this runtime projection; the installed Bundle remains intact.
 
 ## Current execution model
 

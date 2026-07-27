@@ -6,6 +6,6 @@
   "description": "A minimal marketplace-installed reproducibility checklist skill.",
   "categories": ["skills"],
   "kind": "skill-pack",
-  "engines": { "brainpilot": ">=0.1.0 <1.0.0" },
+  "engines": { "brainpilot": ">=0.1.1 <0.2.0" },
   "contributes": { "skills": [{ "id": "reproducibility-checklist", "title": "Reproducibility Checklist", "entry": "content/SKILL.md" }] }
 }
