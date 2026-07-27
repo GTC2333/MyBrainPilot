@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../../utils/api";
 import type { EnabledPreviewer } from "./previewerRegistry";
 import { PREVIEW_RPC_VERSION, isPreviewPluginMessage, type PreviewHostToPluginMessage } from "@brainpilot/plugin-sdk";
+import { emitFileContext, type FileContextFocus } from "../../contexts/fileContext";
 
 export function PluginPreviewHost({ previewer, sandboxId, path, name }: {
   previewer: EnabledPreviewer;
@@ -23,6 +24,12 @@ export function PluginPreviewHost({ previewer, sandboxId, path, name }: {
     }, 10_000);
     const onMessage = (event: MessageEvent) => {
       if (event.source !== iframeRef.current?.contentWindow) return;
+      if (event.data?.type === "file-context/focus" && event.data?.token === tokenRef.current) {
+        const focus = event.data.focus as FileContextFocus | undefined;
+        if (focus && ["time-window", "frame", "position"].includes(focus.kind)) {
+          emitFileContext({ path, name, size: 0, focus });
+        }
+      }
       if (isPreviewPluginMessage(event.data) && event.data.token === tokenRef.current) {
         if (event.data.type === "preview/error") setError(event.data.message);
         if (event.data.type === "preview/rendered") setStatus("");

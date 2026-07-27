@@ -1054,11 +1054,11 @@ export const api = {
   },
 
   plugins: {
-    async marketplace(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; categories?: string[]; permissions?: string[] }; publisher: string; verified: boolean; status?: "test"; releases?: Array<{ version: string; publishedAt: string; releaseNotes: string }> }>> {
+    async marketplace(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; categories?: string[]; permissions?: string[]; engines?: { brainpilot?: string } }; publisher: string; verified: boolean; status?: "test"; compatibility: { brainpilotVersion: string; requiredRange?: string; declared: boolean; compatible: boolean }; latestCompatibleVersion?: string; releases?: Array<{ version: string; publishedAt: string; releaseNotes: string }> }>> {
       if (runtimeConfig.useMockBackend) return [];
       return handleJson(await apiFetch(`${API_BASE}/plugins/marketplace`, { headers: authHeaders() }));
     },
-    async installed(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string }; publisher: string; verified: boolean; enabled: boolean; activeVersion: string; previousVersion?: string; updatedAt?: string }>> {
+    async installed(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; engines?: { brainpilot?: string } }; publisher: string; verified: boolean; enabled: boolean; activeVersion: string; previousVersion?: string; updatedAt?: string; compatibility: { brainpilotVersion: string; requiredRange?: string; declared: boolean; compatible: boolean } }>> {
       if (runtimeConfig.useMockBackend) return [];
       return handleJson(await apiFetch(`${API_BASE}/plugins/installed`, { headers: authHeaders() }));
     },
@@ -1069,6 +1069,11 @@ export const api = {
     async enabledApps(): Promise<Array<{ type: "knowledge-base" | "ui-panel" | "literature-provider" | "workflow"; pluginId: string; pluginVersion: string; displayName: string; contribution: { id: string; title: string; entry: string } }>> {
       if (runtimeConfig.useMockBackend) return [];
       return handleJson(await apiFetch(`${API_BASE}/plugins/enabled-apps`, { headers: authHeaders() }));
+    },
+    async fileContextEnabled(): Promise<boolean> {
+      if (runtimeConfig.useMockBackend) return false;
+      const value = await handleJson<{ enabled: boolean }>(await apiFetch(`${API_BASE}/plugins/file-context-enabled`, { headers: authHeaders() }));
+      return value.enabled === true;
     },
     async updates(): Promise<Array<{ pluginId: string; currentVersion: string; latestVersion: string; updateAvailable: boolean; previousVersion?: string; releaseNotes?: string; publishedAt?: string }>> {
       if (runtimeConfig.useMockBackend) return [];

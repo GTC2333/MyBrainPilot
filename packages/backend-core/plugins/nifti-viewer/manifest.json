@@ -6,7 +6,7 @@
   "description": "Read-only previews for neuroimaging, EEG, microscopy, and neurophysiology containers.",
   "categories": ["visualization"],
   "kind": "previewer",
-  "engines": { "brainpilot": ">=0.1.0" },
+  "engines": { "brainpilot": ">=0.1.1 <0.2.0" },
   "permissions": ["read:workspace", "read:data", "compute:worker"],
   "contributes": {
     "previewers": [

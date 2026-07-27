@@ -18,6 +18,7 @@ import {
   isSafePluginPath,
   isBrainPilotVersionCompatible,
   parsePluginManifest,
+  parsePublishablePluginManifest,
   type LegacyPluginKind,
   type PluginManifest,
   type PluginPermission,
@@ -40,6 +41,15 @@ export interface MarketplaceEntry {
   homepage?: string;
   status?: "test";
   releases?: MarketplaceRelease[];
+  compatibility?: PluginCompatibility;
+  latestCompatibleVersion?: string;
+}
+
+export interface PluginCompatibility {
+  brainpilotVersion: string;
+  requiredRange?: string;
+  declared: boolean;
+  compatible: boolean;
 }
 
 export interface MarketplaceRelease {
@@ -59,6 +69,7 @@ export interface InstalledPlugin {
   activeVersion: string;
   previousVersion?: string;
   updatedAt?: string;
+  compatibility?: PluginCompatibility;
 }
 
 export interface PluginUpdateStatus {
@@ -109,6 +120,8 @@ const BUILTIN_PLUGIN_RELEASES: readonly BuiltinPluginRelease[] = [
   { source: "nifti-viewer", version: "0.4.0", publishedAt: "2026-07-24T00:00:00.000Z", releaseNotes: "Adds a larger interactive EEG workspace with full-record navigation, time-window zoom, and channel selection; image previews now scale to the available panel width." },
   { source: "nifti-viewer", version: "0.5.0", publishedAt: "2026-07-24T00:00:00.000Z", releaseNotes: "Adds compound-dataset delivery to Preview RPC and renders BrainVision .vhdr, .eeg, and .vmrk selections as one waveform and marker preview." },
   { source: "nifti-viewer", version: "0.6.0", publishedAt: "2026-07-24T00:00:00.000Z", releaseNotes: "Merges the trusted FIF, NWB, and SNIRF worker into the Neuroscience Data Viewer; one plugin now selects browser or worker rendering per format." },
+  { source: "nifti-viewer", version: "0.7.0", publishedAt: "2026-07-25T00:00:00.000Z", releaseNotes: "Adds Send current view to chat for interactive EEG previews, including the active time window and selected channels." },
+  { source: "file-context-bridge", version: "0.1.0", publishedAt: "2026-07-25T00:00:00.000Z", releaseNotes: "Initial opt-in bridge for dragging a file reference or sharing the active preview focus with an agent." },
   { source: "research-methods-skill", version: "0.1.0", publishedAt: "2026-07-23T00:00:00.000Z", releaseNotes: "Initial official release." },
   { source: "brain-atlas-knowledge", version: "0.1.0", publishedAt: "2026-07-23T00:00:00.000Z", releaseNotes: "Initial official release." },
   { source: "research-dashboard", version: "0.1.0", publishedAt: "2026-07-23T00:00:00.000Z", releaseNotes: "Initial official release." },
@@ -122,6 +135,7 @@ const TEST_PLUGIN_SOURCES = new Set([
   "research-dashboard",
   "neuroscience-literature",
   "reproducible-workflow",
+  "file-context-bridge",
 ]);
 
 export function pluginsDir(dataDir: string): string {
@@ -223,7 +237,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 function parseMarketplaceEntry(value: unknown): MarketplaceEntry | null {
   if (!isObject(value) || typeof value.publisher !== "string" || !value.publisher.trim()) return null;
-  const manifest = parsePluginManifest(value.manifest);
+  const manifest = parsePublishablePluginManifest(value.manifest);
   if (!manifest) return null;
   let artifact: MarketplaceEntry["artifact"];
   if (value.artifact !== undefined) {
@@ -233,6 +247,16 @@ function parseMarketplaceEntry(value: unknown): MarketplaceEntry | null {
   return { manifest, publisher: value.publisher.trim(), ...(artifact ? { artifact } : {}), verified: value.verified === true,
     ...(value.status === "test" ? { status: "test" as const } : {}),
     ...(typeof value.homepage === "string" ? { homepage: value.homepage } : {}) };
+}
+
+function compatibilityFor(manifest: PluginManifest): PluginCompatibility {
+  const requiredRange = manifest.engines?.brainpilot;
+  return {
+    brainpilotVersion: backendVersion,
+    ...(requiredRange ? { requiredRange } : {}),
+    declared: Boolean(requiredRange),
+    compatible: isBrainPilotVersionCompatible(requiredRange, backendVersion),
+  };
 }
 
 async function readRegistry(dataDir: string): Promise<RegistryFile> {
@@ -254,6 +278,7 @@ async function readRegistry(dataDir: string): Promise<RegistryFile> {
       activeVersion,
       ...(typeof item.previousVersion === "string" ? { previousVersion: item.previousVersion } : {}),
       ...(typeof item.updatedAt === "string" ? { updatedAt: item.updatedAt } : {}),
+      compatibility: compatibilityFor(manifest),
     };
   }
   return { plugins };
@@ -286,12 +311,36 @@ export async function listMarketplace(dataDir: string): Promise<MarketplaceEntry
     const source = BUILTIN_PLUGIN_RELEASES.find((release) => release.version === latest.version && release.source && latest.artifact.url === builtinArtifactUrl(release))?.source;
     return { manifest: latest.manifest, publisher: "BrainPilot", verified: true, artifact: latest.artifact, releases, ...(source && TEST_PLUGIN_SOURCES.has(source) ? { status: "test" as const } : {}) };
   });
-  return [...builtins.filter((builtin) => !configured.some((entry) => entry.manifest.id === builtin.manifest.id)), ...configured];
+  return [...builtins.filter((builtin) => !configured.some((entry) => entry.manifest.id === builtin.manifest.id)), ...configured]
+    .map((entry) => {
+      const latestCompatibleVersion = compatibleReleases(entry)[0]?.version;
+      return {
+        ...entry,
+        compatibility: compatibilityFor(entry.manifest),
+        ...(latestCompatibleVersion ? { latestCompatibleVersion } : {}),
+      };
+    });
 }
 
 export async function listInstalledPlugins(dataDir: string): Promise<InstalledPlugin[]> {
   const registry = await readRegistry(dataDir);
+  for (const plugin of Object.values(registry.plugins)) {
+    if (!plugin.enabled || (plugin.manifest.contributes?.skills?.length ?? 0) === 0) continue;
+    const current = skillProjectionRoot(dataDir, plugin.manifest);
+    const legacy = legacySkillProjectionRoot(dataDir, plugin.manifest);
+    if (!await pathExists(current) || await pathExists(legacy)) {
+      await syncSkillContributions(dataDir, plugin.manifest, true);
+    }
+  }
   return Object.values(registry.plugins).sort((a, b) => a.manifest.displayName.localeCompare(b.manifest.displayName));
+}
+
+/** File-context bridge is opt-in: host drop/focus events are accepted only
+ * while this declared marketplace integration is installed and enabled. */
+export async function isFileContextBridgeEnabled(dataDir: string): Promise<boolean> {
+  return (await listInstalledPlugins(dataDir)).some((plugin) =>
+    plugin.enabled && plugin.compatibility?.compatible !== false && plugin.manifest.id === "org.brainpilot.file-context-bridge",
+  );
 }
 
 async function readArtifact(dataDir: string, artifact: NonNullable<MarketplaceEntry["artifact"]>): Promise<Buffer> {
@@ -404,6 +453,7 @@ export async function installPlugin(dataDir: string, id: string, requestedVersio
     enabled: false,
     installedAt: new Date().toISOString(),
     activeVersion: release.version,
+    compatibility: compatibilityFor(release.manifest),
   };
   registry.plugins[id] = installed;
   await writeJsonAtomic(registryPath(dataDir), registry);
@@ -458,6 +508,7 @@ export async function updatePlugin(dataDir: string, id: string): Promise<Install
   installed.activeVersion = release.version;
   installed.previousVersion = previousVersion;
   installed.updatedAt = new Date().toISOString();
+  installed.compatibility = compatibilityFor(release.manifest);
   if (installed.enabled) await syncSkillContributions(dataDir, installed.manifest, true);
   await writeJsonAtomic(registryPath(dataDir), registry);
   await pruneInstalledVersions(dataDir, id, [installed.activeVersion, previousVersion]);
@@ -471,12 +522,14 @@ export async function rollbackPlugin(dataDir: string, id: string): Promise<Insta
   if (!installed.previousVersion) throw new Error("plugin has no previous version to restore");
   const previousManifest = await readInstalledManifest(dataDir, id, installed.previousVersion);
   if (!previousManifest) throw new Error("previous plugin version is no longer installed");
+  if (!isBrainPilotVersionCompatible(previousManifest.engines?.brainpilot, backendVersion)) throw new Error(`plugin requires BrainPilot ${previousManifest.engines?.brainpilot}; current version is ${backendVersion}`);
   if (installed.enabled) await syncSkillContributions(dataDir, installed.manifest, false);
   const replacedVersion = installed.activeVersion;
   installed.manifest = previousManifest;
   installed.activeVersion = previousManifest.version;
   installed.previousVersion = replacedVersion;
   installed.updatedAt = new Date().toISOString();
+  installed.compatibility = compatibilityFor(previousManifest);
   if (installed.enabled) await syncSkillContributions(dataDir, installed.manifest, true);
   await writeJsonAtomic(registryPath(dataDir), registry);
   return installed;
@@ -486,6 +539,7 @@ export async function setPluginEnabled(dataDir: string, id: string, enabled: boo
   const registry = await readRegistry(dataDir);
   const installed = registry.plugins[id];
   if (!installed) return null;
+  if (enabled && !isBrainPilotVersionCompatible(installed.manifest.engines?.brainpilot, backendVersion)) throw new Error(`plugin requires BrainPilot ${installed.manifest.engines?.brainpilot}; current version is ${backendVersion}`);
   await syncSkillContributions(dataDir, installed.manifest, enabled);
   installed.enabled = enabled;
   await writeJsonAtomic(registryPath(dataDir), registry);
@@ -493,16 +547,60 @@ export async function setPluginEnabled(dataDir: string, id: string, enabled: boo
 }
 
 async function syncSkillContributions(dataDir: string, manifest: PluginManifest, enabled: boolean): Promise<void> {
-  const targetRoot = path.join(dataDir, "bp_template", "skills-router", "99_Marketplace", manifest.id);
-  if (!enabled) { await fs.rm(targetRoot, { recursive: true, force: true }); return; }
-  for (const skill of manifest.contributes?.skills ?? []) {
-    const sourceRoot = path.resolve(installedVersionPath(dataDir, manifest));
-    const source = path.resolve(sourceRoot, skill.entry);
-    if (!source.startsWith(`${sourceRoot}${path.sep}`)) throw new Error("skill entry escapes plugin bundle");
-    const target = path.join(targetRoot, skill.id, "SKILL.md");
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    await fs.copyFile(source, target);
+  const routerRoot = path.join(dataDir, "bp_template", "skills-router");
+  const category = `99_Marketplace_${manifest.id.replace(/[^A-Za-z0-9._-]/g, "_")}`;
+  const targetRoot = skillProjectionRoot(dataDir, manifest);
+  // Remove the original three-level MVP projection as part of migration.
+  const legacyRoot = legacySkillProjectionRoot(dataDir, manifest);
+  const removeProjection = async (target: string): Promise<void> => {
+    try { await fs.access(target); } catch { return; }
+    const disabledRoot = path.join(pluginsDir(dataDir), ".disabled-skills");
+    await fs.mkdir(disabledRoot, { recursive: true, mode: 0o700 });
+    const detached = path.join(disabledRoot, `${manifest.id}.${randomUUID()}`);
+    await fs.rename(target, detached);
+    await fs.rm(detached, { recursive: true, force: true });
+  };
+  if (!enabled) {
+    await removeProjection(targetRoot);
+    await removeProjection(legacyRoot);
+    return;
   }
+
+  const skills = manifest.contributes?.skills ?? [];
+  if (skills.length === 0) return;
+  await fs.mkdir(routerRoot, { recursive: true, mode: 0o700 });
+  const temporary = path.join(routerRoot, `.${category}.${randomUUID()}.tmp`);
+  await fs.mkdir(temporary, { recursive: true, mode: 0o700 });
+  try {
+    const installedRoot = path.resolve(installedVersionPath(dataDir, manifest));
+    for (const skill of skills) {
+      const entry = path.resolve(installedRoot, skill.entry);
+      if (!entry.startsWith(`${installedRoot}${path.sep}`) || path.basename(entry).toLowerCase() !== "skill.md") throw new Error("skill entry must be a safe SKILL.md inside the plugin bundle");
+      const sourceDir = path.dirname(entry);
+      const targetDir = path.resolve(temporary, skill.id);
+      if (!targetDir.startsWith(`${temporary}${path.sep}`)) throw new Error("skill id escapes marketplace category");
+      await fs.cp(sourceDir, targetDir, { recursive: true, force: false, errorOnExist: true });
+    }
+    await removeProjection(targetRoot);
+    await fs.rename(temporary, targetRoot);
+    await removeProjection(legacyRoot);
+  } catch (error) {
+    await fs.rm(temporary, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function skillProjectionRoot(dataDir: string, manifest: PluginManifest): string {
+  const category = `99_Marketplace_${manifest.id.replace(/[^A-Za-z0-9._-]/g, "_")}`;
+  return path.join(dataDir, "bp_template", "skills-router", category);
+}
+
+function legacySkillProjectionRoot(dataDir: string, manifest: PluginManifest): string {
+  return path.join(dataDir, "bp_template", "skills-router", "99_Marketplace", manifest.id);
+}
+
+async function pathExists(target: string): Promise<boolean> {
+  try { await fs.access(target); return true; } catch { return false; }
 }
 
 export async function uninstallPlugin(dataDir: string, id: string): Promise<boolean> {
@@ -518,7 +616,7 @@ export async function uninstallPlugin(dataDir: string, id: string): Promise<bool
 
 export async function listEnabledPreviewers(dataDir: string): Promise<EnabledPreviewer[]> {
   const installed = await listInstalledPlugins(dataDir);
-  return installed.flatMap((plugin) => plugin.enabled
+  return installed.flatMap((plugin) => plugin.enabled && plugin.compatibility?.compatible !== false
     ? (plugin.manifest.contributes?.previewers ?? [])
       .filter((previewer) => previewer.mode !== "editable" && Boolean(previewer.entry))
       .map((previewer) => ({ pluginId: plugin.manifest.id, pluginVersion: plugin.manifest.version, displayName: plugin.manifest.displayName, previewer }))
@@ -527,7 +625,7 @@ export async function listEnabledPreviewers(dataDir: string): Promise<EnabledPre
 
 export async function listEnabledPluginApps(dataDir: string): Promise<EnabledPluginApp[]> {
   return (await listInstalledPlugins(dataDir)).flatMap((plugin) => {
-    if (!plugin.enabled) return [];
+    if (!plugin.enabled || plugin.compatibility?.compatible === false) return [];
     const groups: Array<[EnabledPluginApp["type"], EntryContribution[]]> = [
       ["knowledge-base", plugin.manifest.contributes?.knowledgeBases ?? []],
       ["ui-panel", plugin.manifest.contributes?.panels ?? []],
@@ -540,7 +638,7 @@ export async function listEnabledPluginApps(dataDir: string): Promise<EnabledPlu
 
 /** Read only the declared UI entry of an enabled plugin. */
 export async function readEnabledPluginUi(dataDir: string, id: string, version: string): Promise<string | null> {
-  const installed = (await listInstalledPlugins(dataDir)).find((plugin) => plugin.enabled && plugin.manifest.id === id && plugin.manifest.version === version);
+  const installed = (await listInstalledPlugins(dataDir)).find((plugin) => plugin.enabled && plugin.compatibility?.compatible !== false && plugin.manifest.id === id && plugin.manifest.version === version);
   if (!installed) return null;
   const entries = new Set((installed.manifest.contributes?.previewers ?? []).map((previewer) => previewer.entry).filter(Boolean));
   // Multi-entry preview plugins retain a conventional UI route for legacy
@@ -554,7 +652,7 @@ export async function readEnabledPluginUi(dataDir: string, id: string, version: 
 }
 
 export async function readEnabledPluginAsset(dataDir: string, id: string, version: string, asset: string): Promise<Buffer | null> {
-  const installed = (await listInstalledPlugins(dataDir)).find((plugin) => plugin.enabled && plugin.manifest.id === id && plugin.manifest.version === version);
+  const installed = (await listInstalledPlugins(dataDir)).find((plugin) => plugin.enabled && plugin.compatibility?.compatible !== false && plugin.manifest.id === id && plugin.manifest.version === version);
   if (!installed || !isSafePluginPath(asset) || asset === "manifest.json") return null;
   const root = path.resolve(installedVersionPath(dataDir, installed.manifest));
   const target = path.resolve(root, asset);

@@ -9905,6 +9905,7 @@ button {
 
 .plugin-card__state.is-enabled { background: color-mix(in srgb, #16a36a 12%, var(--color-surface)); color: #16855b; }
 .plugin-card__state.is-update { background: color-mix(in srgb, #d98b14 15%, var(--color-surface)); color: #a8640b; }
+.plugin-card__state.is-incompatible { background: color-mix(in srgb, var(--color-danger) 12%, var(--color-surface)); color: var(--color-danger); }
 .plugin-card__actions { position: relative; z-index: 2; display: flex; min-height: 34px; justify-content: flex-end; gap: 8px; }
 
 .plugin-card__button {

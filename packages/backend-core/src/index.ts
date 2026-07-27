@@ -54,6 +54,7 @@ export {
   parsePluginManifest,
   listMarketplace,
   listInstalledPlugins,
+  isFileContextBridgeEnabled,
   listEnabledPreviewers,
   listEnabledPluginApps,
   listPluginUpdates,
@@ -74,6 +75,7 @@ export type {
   MarketplaceRelease,
   InstalledPlugin,
   PluginUpdateStatus,
+  PluginCompatibility,
   EnabledPreviewer,
   EnabledPluginApp,
 } from "./plugins.js";

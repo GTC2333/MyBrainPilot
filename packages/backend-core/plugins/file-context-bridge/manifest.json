@@ -1,0 +1,12 @@
+{
+  "id": "org.brainpilot.file-context-bridge",
+  "version": "0.1.0",
+  "apiVersion": "1",
+  "displayName": "File Context Bridge",
+  "description": "Send a selected file and its current preview focus to an agent without copying raw data into chat.",
+  "categories": ["workflow", "visualization"],
+  "kind": "workflow",
+  "engines": { "brainpilot": ">=0.1.1 <0.2.0" },
+  "permissions": ["read:workspace", "read:data"],
+  "contributes": { "workflows": [{ "id": "file-context", "title": "File Context Bridge", "entry": "ui/index.html", "format": "html" }] }
+}

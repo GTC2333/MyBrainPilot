@@ -1,12 +1,21 @@
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { parsePluginManifest, type PluginManifest } from "./index.js";
+import { parsePluginManifest, parsePublishablePluginManifest, type PluginManifest } from "./index.js";
+
+const sdkVersion = (createRequire(import.meta.url)("../package.json") as { version: string }).version;
+
+function compatibleBrainPilotRange(version: string): string {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!match) return `=${version}`;
+  return `>=${match[1]}.${match[2]}.${match[3]} <${match[1]}.${Number(match[2]) + 1}.0`;
+}
 
 export async function readPluginManifest(root: string): Promise<PluginManifest> {
   const raw = JSON.parse(await fs.readFile(path.join(root, "manifest.json"), "utf8")) as unknown;
-  const manifest = parsePluginManifest(raw);
-  if (!manifest) throw new Error("Invalid BrainPilot plugin manifest");
+  const manifest = parsePublishablePluginManifest(raw);
+  if (!manifest) throw new Error("Invalid BrainPilot plugin manifest: engines.brainpilot with a valid version range is required");
   for (const previewer of manifest.contributes?.previewers ?? []) {
     try { await fs.access(path.join(root, previewer.entry)); }
     catch { throw new Error(`Previewer entry not found: ${previewer.entry}`); }
@@ -34,7 +43,7 @@ export async function packPlugin(root: string, output?: string): Promise<{ outpu
 }
 
 export async function createPreviewerPlugin(root: string, id: string): Promise<void> {
-  const manifest = { id, version: "0.1.0", apiVersion: "1", displayName: id.split(/[._-]/).at(-1) ?? id, description: "A BrainPilot file preview plugin.", categories: ["visualization"], permissions: ["read:workspace"], contributes: { previewers: [{ id: "main", match: { extensions: [".example"] }, priority: 100, mode: "readonly", entry: "ui/index.html" }] } };
+  const manifest = { id, version: "0.1.0", apiVersion: "1", displayName: id.split(/[._-]/).at(-1) ?? id, description: "A BrainPilot file preview plugin.", categories: ["visualization"], engines: { brainpilot: compatibleBrainPilotRange(sdkVersion) }, permissions: ["read:workspace"], contributes: { previewers: [{ id: "main", match: { extensions: [".example"] }, priority: 100, mode: "readonly", entry: "ui/index.html" }] } };
   if (!parsePluginManifest(manifest)) throw new Error("Invalid plugin id; use a reverse-domain id such as org.example.viewer");
   await fs.mkdir(path.join(root, "ui"), { recursive: true });
   await fs.writeFile(path.join(root, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx" });

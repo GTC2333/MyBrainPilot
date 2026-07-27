@@ -6,6 +6,6 @@
   "description": "A searchable static literature-provider demonstrator.",
   "categories": ["knowledge"],
   "kind": "literature-provider",
-  "engines": { "brainpilot": ">=0.1.0 <1.0.0" },
+  "engines": { "brainpilot": ">=0.1.1 <0.2.0" },
   "contributes": { "literatureProviders": [{ "id": "sample-papers", "title": "Sample Neuroscience Papers", "entry": "ui/index.html", "format": "html" }] }
 }
