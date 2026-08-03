@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import {
   PLUGIN_API_VERSION,
+  SUPPORTED_PLUGIN_PROTOCOLS,
   isSafePluginPath,
   isBrainPilotVersionCompatible,
   parsePluginManifest,
@@ -43,6 +44,17 @@ export interface MarketplaceEntry {
   releases?: MarketplaceRelease[];
   compatibility?: PluginCompatibility;
   latestCompatibleVersion?: string;
+  source?: { id: string; type: "builtin" | "local" | "https" };
+}
+
+export interface MarketplaceSourceStatus {
+  id: string;
+  type: "builtin" | "local" | "https";
+  enabled: boolean;
+  status: "ready" | "error";
+  pluginCount: number;
+  url?: string;
+  error?: string;
 }
 
 export interface PluginCompatibility {
@@ -50,6 +62,8 @@ export interface PluginCompatibility {
   requiredRange?: string;
   declared: boolean;
   compatible: boolean;
+  status: "compatible" | "warning" | "incompatible";
+  issues: Array<{ code: string; severity: "warning" | "error"; message: string }>;
 }
 
 export interface MarketplaceRelease {
@@ -122,6 +136,7 @@ const BUILTIN_PLUGIN_RELEASES: readonly BuiltinPluginRelease[] = [
   { source: "nifti-viewer", version: "0.6.0", publishedAt: "2026-07-24T00:00:00.000Z", releaseNotes: "Merges the trusted FIF, NWB, and SNIRF worker into the Neuroscience Data Viewer; one plugin now selects browser or worker rendering per format." },
   { source: "nifti-viewer", version: "0.7.0", publishedAt: "2026-07-25T00:00:00.000Z", releaseNotes: "Adds Send current view to chat for interactive EEG previews, including the active time window and selected channels." },
   { source: "file-context-bridge", version: "0.1.0", publishedAt: "2026-07-25T00:00:00.000Z", releaseNotes: "Initial opt-in bridge for dragging a file reference or sharing the active preview focus with an agent." },
+  { source: "academic-writing-instructions", version: "0.1.0", publishedAt: "2026-07-28T00:00:00.000Z", releaseNotes: "Initial Agent Instructions Protocol v1 test contribution." },
   { source: "research-methods-skill", version: "0.1.0", publishedAt: "2026-07-23T00:00:00.000Z", releaseNotes: "Initial official release." },
   { source: "brain-atlas-knowledge", version: "0.1.0", publishedAt: "2026-07-23T00:00:00.000Z", releaseNotes: "Initial official release." },
   { source: "research-dashboard", version: "0.1.0", publishedAt: "2026-07-23T00:00:00.000Z", releaseNotes: "Initial official release." },
@@ -136,6 +151,7 @@ const TEST_PLUGIN_SOURCES = new Set([
   "neuroscience-literature",
   "reproducible-workflow",
   "file-context-bridge",
+  "academic-writing-instructions",
 ]);
 
 export function pluginsDir(dataDir: string): string {
@@ -148,6 +164,10 @@ function registryPath(dataDir: string): string {
 
 function marketplacePath(dataDir: string): string {
   return path.join(pluginsDir(dataDir), "marketplace.json");
+}
+
+function marketplaceSourcesPath(dataDir: string): string {
+  return path.join(pluginsDir(dataDir), "marketplace-sources.json");
 }
 
 function installedVersionPath(dataDir: string, manifest: PluginManifest): string {
@@ -244,19 +264,127 @@ function parseMarketplaceEntry(value: unknown): MarketplaceEntry | null {
     if (!isObject(value.artifact) || typeof value.artifact.url !== "string" || typeof value.artifact.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(value.artifact.sha256)) return null;
     artifact = { url: value.artifact.url, sha256: value.artifact.sha256.toLowerCase() };
   }
+  let releases: MarketplaceRelease[] | undefined;
+  if (value.releases !== undefined) {
+    if (!Array.isArray(value.releases)) return null;
+    releases = [];
+    for (const raw of value.releases) {
+      if (!isObject(raw) || typeof raw.version !== "string" || typeof raw.publishedAt !== "string" || typeof raw.releaseNotes !== "string") return null;
+      const releaseManifest = parsePublishablePluginManifest(raw.manifest);
+      if (!releaseManifest || releaseManifest.id !== manifest.id || releaseManifest.version !== raw.version || !isObject(raw.artifact) || typeof raw.artifact.url !== "string" || typeof raw.artifact.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(raw.artifact.sha256)) return null;
+      releases.push({ version: raw.version, manifest: releaseManifest, artifact: { url: raw.artifact.url, sha256: raw.artifact.sha256.toLowerCase() }, publishedAt: raw.publishedAt, releaseNotes: raw.releaseNotes });
+    }
+  }
   return { manifest, publisher: value.publisher.trim(), ...(artifact ? { artifact } : {}), verified: value.verified === true,
+    ...(releases?.length ? { releases } : {}),
     ...(value.status === "test" ? { status: "test" as const } : {}),
     ...(typeof value.homepage === "string" ? { homepage: value.homepage } : {}) };
 }
 
-function compatibilityFor(manifest: PluginManifest): PluginCompatibility {
+interface MarketplaceSourceDefinition { id: string; type: "https"; url: string; enabled: boolean; }
+
+function parseMarketplaceSourceDefinitions(value: unknown): MarketplaceSourceDefinition[] {
+  if (!isObject(value) || !Array.isArray(value.sources)) return [];
+  return value.sources.flatMap((source) => {
+    if (!isObject(source) || typeof source.id !== "string" || !/^[A-Za-z0-9._-]+$/.test(source.id) || source.type !== "https" || typeof source.url !== "string" || !source.url.startsWith("https://")) return [];
+    return [{ id: source.id, type: "https" as const, url: source.url, enabled: source.enabled !== false }];
+  });
+}
+
+async function readMarketplaceSource(raw: unknown, source: MarketplaceEntry["source"]): Promise<MarketplaceEntry[]> {
+  if (!isObject(raw) || !Array.isArray(raw.plugins)) return [];
+  return raw.plugins.map(parseMarketplaceEntry).filter((entry): entry is MarketplaceEntry => entry !== null).map((entry) => ({ ...entry, source }));
+}
+
+function resolveRemoteArtifacts(entry: MarketplaceEntry, catalogueUrl: string): MarketplaceEntry | null {
+  const resolveArtifact = (artifact: NonNullable<MarketplaceEntry["artifact"]>): NonNullable<MarketplaceEntry["artifact"]> | null => {
+    try {
+      const url = new URL(artifact.url, catalogueUrl);
+      return url.protocol === "https:" ? { ...artifact, url: url.toString() } : null;
+    } catch { return null; }
+  };
+  const artifact = entry.artifact ? resolveArtifact(entry.artifact) : undefined;
+  if (entry.artifact && !artifact) return null;
+  const releases = entry.releases?.map((release) => {
+    const resolved = resolveArtifact(release.artifact);
+    return resolved ? { ...release, artifact: resolved } : null;
+  });
+  if (releases?.some((release) => release === null)) return null;
+  return { ...entry, ...(artifact ? { artifact } : {}), ...(releases ? { releases: releases as MarketplaceRelease[] } : {}) };
+}
+
+export async function loadMarketplaceSources(dataDir: string, fetchFn: typeof fetch = fetch): Promise<{ entries: MarketplaceEntry[]; sources: MarketplaceSourceStatus[] }> {
+  const entries: MarketplaceEntry[] = [];
+  const sources: MarketplaceSourceStatus[] = [];
+  const localRaw = await readJson(marketplacePath(dataDir));
+  const localEntries = await readMarketplaceSource(localRaw, { id: "local", type: "local" });
+  entries.push(...localEntries);
+  sources.push({ id: "local", type: "local", enabled: true, status: "ready", pluginCount: localEntries.length });
+  const definitions = parseMarketplaceSourceDefinitions(await readJson(marketplaceSourcesPath(dataDir)));
+  for (const definition of definitions) {
+    if (!definition.enabled) {
+      sources.push({ id: definition.id, type: "https", enabled: false, status: "ready", pluginCount: 0, url: definition.url });
+      continue;
+    }
+    try {
+      const response = await fetchFn(definition.url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(8_000) });
+      if (!response.ok) throw new Error(`catalogue request failed (${response.status})`);
+      const remoteEntries = (await readMarketplaceSource(await response.json(), { id: definition.id, type: "https" }))
+        .map((entry) => resolveRemoteArtifacts(entry, definition.url))
+        .filter((entry): entry is MarketplaceEntry => entry !== null);
+      entries.push(...remoteEntries);
+      sources.push({ id: definition.id, type: "https", enabled: true, status: "ready", pluginCount: remoteEntries.length, url: definition.url });
+    } catch (error) {
+      sources.push({ id: definition.id, type: "https", enabled: true, status: "error", pluginCount: 0, url: definition.url, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return { entries, sources };
+}
+
+function deploymentEnvironment(): "local" | "cloud" | "browser" {
+  return process.env.BP_LOCAL_MODE === "0" ? "cloud" : "local";
+}
+
+function compatibilityFor(manifest: PluginManifest, installed: Record<string, InstalledPlugin> = {}, hostVersion = backendVersion, environment = deploymentEnvironment()): PluginCompatibility {
   const requiredRange = manifest.engines?.brainpilot;
+  const issues: PluginCompatibility["issues"] = [];
+  if (!isBrainPilotVersionCompatible(requiredRange, hostVersion)) issues.push({ code: "brainpilot-version", severity: "error", message: `Requires BrainPilot ${requiredRange}; current version is ${hostVersion}.` });
+  if (manifest.environments?.length && !manifest.environments.includes(environment)) issues.push({ code: "environment", severity: "error", message: `Plugin does not support the ${environment} environment.` });
+  for (const [name, required] of Object.entries(manifest.protocols ?? {})) {
+    const actual = SUPPORTED_PLUGIN_PROTOCOLS[name as keyof typeof SUPPORTED_PLUGIN_PROTOCOLS];
+    if (actual !== required) issues.push({ code: "protocol", severity: "error", message: `Requires ${name} protocol ${required}; host provides ${actual ?? "none"}.` });
+  }
+  for (const dependency of manifest.dependencies ?? []) {
+    const found = installed[dependency.id];
+    const severity = dependency.optional ? "warning" as const : "error" as const;
+    if (!found) issues.push({ code: "dependency-missing", severity, message: `Dependency ${dependency.id} ${dependency.version} is not installed.` });
+    else if (!isBrainPilotVersionCompatible(dependency.version, found.activeVersion)) issues.push({ code: "dependency-version", severity, message: `Dependency ${dependency.id} ${found.activeVersion} does not satisfy ${dependency.version}.` });
+    else if (!found.enabled) issues.push({ code: "dependency-disabled", severity, message: `Dependency ${dependency.id} is disabled.` });
+  }
+  for (const [id, plugin] of Object.entries(installed)) {
+    if (!plugin.enabled || id === manifest.id) continue;
+    if (manifest.conflicts?.includes(id) || plugin.manifest.conflicts?.includes(manifest.id)) issues.push({ code: "plugin-conflict", severity: "error", message: `Conflicts with enabled plugin ${id}.` });
+  }
+  const compatible = !issues.some((issue) => issue.severity === "error");
   return {
-    brainpilotVersion: backendVersion,
+    brainpilotVersion: hostVersion,
     ...(requiredRange ? { requiredRange } : {}),
     declared: Boolean(requiredRange),
-    compatible: isBrainPilotVersionCompatible(requiredRange, backendVersion),
+    compatible,
+    status: compatible ? issues.length ? "warning" : "compatible" : "incompatible",
+    issues,
   };
+}
+
+export async function preflightPluginCompatibility(dataDir: string, targetVersion: string, environment: "local" | "cloud" | "browser" = deploymentEnvironment()): Promise<Array<{ pluginId: string; activeVersion: string; enabled: boolean; compatibility: PluginCompatibility }>> {
+  if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(targetVersion)) throw new Error("target BrainPilot version must be SemVer");
+  const registry = await readRegistry(dataDir);
+  return Object.values(registry.plugins).map((plugin) => ({
+    pluginId: plugin.manifest.id,
+    activeVersion: plugin.activeVersion,
+    enabled: plugin.enabled,
+    compatibility: compatibilityFor(plugin.manifest, registry.plugins, targetVersion, environment),
+  }));
 }
 
 async function readRegistry(dataDir: string): Promise<RegistryFile> {
@@ -278,17 +406,14 @@ async function readRegistry(dataDir: string): Promise<RegistryFile> {
       activeVersion,
       ...(typeof item.previousVersion === "string" ? { previousVersion: item.previousVersion } : {}),
       ...(typeof item.updatedAt === "string" ? { updatedAt: item.updatedAt } : {}),
-      compatibility: compatibilityFor(manifest),
     };
   }
+  for (const plugin of Object.values(plugins)) plugin.compatibility = compatibilityFor(plugin.manifest, plugins);
   return { plugins };
 }
 
 export async function listMarketplace(dataDir: string): Promise<MarketplaceEntry[]> {
-  const raw = await readJson(marketplacePath(dataDir));
-  const configured = isObject(raw) && Array.isArray(raw.plugins)
-    ? raw.plugins.map(parseMarketplaceEntry).filter((entry): entry is MarketplaceEntry => entry !== null)
-    : [];
+  const { entries: configured } = await loadMarketplaceSources(dataDir);
   const builtinReleases = await Promise.all(BUILTIN_PLUGIN_RELEASES.map(async (release): Promise<MarketplaceRelease> => {
     const bytes = await readBuiltinPluginBundle(release);
     return {
@@ -309,27 +434,38 @@ export async function listMarketplace(dataDir: string): Promise<MarketplaceEntry
     releases.sort((left, right) => comparePluginVersions(right.version, left.version));
     const latest = releases[0]!;
     const source = BUILTIN_PLUGIN_RELEASES.find((release) => release.version === latest.version && release.source && latest.artifact.url === builtinArtifactUrl(release))?.source;
-    return { manifest: latest.manifest, publisher: "BrainPilot", verified: true, artifact: latest.artifact, releases, ...(source && TEST_PLUGIN_SOURCES.has(source) ? { status: "test" as const } : {}) };
+    return { manifest: latest.manifest, publisher: "BrainPilot", verified: true, artifact: latest.artifact, releases, source: { id: "builtin", type: "builtin" }, ...(source && TEST_PLUGIN_SOURCES.has(source) ? { status: "test" as const } : {}) };
   });
-  return [...builtins.filter((builtin) => !configured.some((entry) => entry.manifest.id === builtin.manifest.id)), ...configured]
+  const selected = new Map(builtins.map((entry) => [entry.manifest.id, entry]));
+  for (const entry of configured) selected.set(entry.manifest.id, entry);
+  const registry = await readRegistry(dataDir);
+  return [...selected.values()]
     .map((entry) => {
       const latestCompatibleVersion = compatibleReleases(entry)[0]?.version;
       return {
         ...entry,
-        compatibility: compatibilityFor(entry.manifest),
+        compatibility: compatibilityFor(entry.manifest, registry.plugins),
         ...(latestCompatibleVersion ? { latestCompatibleVersion } : {}),
       };
     });
 }
 
+export async function listMarketplaceSourceStatuses(dataDir: string): Promise<MarketplaceSourceStatus[]> {
+  const loaded = await loadMarketplaceSources(dataDir);
+  return [{ id: "builtin", type: "builtin", enabled: true, status: "ready", pluginCount: new Set(BUILTIN_PLUGIN_RELEASES.map((release) => release.source)).size }, ...loaded.sources];
+}
+
 export async function listInstalledPlugins(dataDir: string): Promise<InstalledPlugin[]> {
   const registry = await readRegistry(dataDir);
   for (const plugin of Object.values(registry.plugins)) {
-    if (!plugin.enabled || (plugin.manifest.contributes?.skills?.length ?? 0) === 0) continue;
-    const current = skillProjectionRoot(dataDir, plugin.manifest);
-    const legacy = legacySkillProjectionRoot(dataDir, plugin.manifest);
-    if (!await pathExists(current) || await pathExists(legacy)) {
-      await syncSkillContributions(dataDir, plugin.manifest, true);
+    if (!plugin.enabled) continue;
+    if ((plugin.manifest.contributes?.skills?.length ?? 0) > 0) {
+      const current = skillProjectionRoot(dataDir, plugin.manifest);
+      const legacy = legacySkillProjectionRoot(dataDir, plugin.manifest);
+      if (!await pathExists(current) || await pathExists(legacy)) await syncSkillContributions(dataDir, plugin.manifest, true);
+    }
+    if ((plugin.manifest.contributes?.agentInstructions?.length ?? 0) > 0 && !await pathExists(agentInstructionProjectionRoot(dataDir, plugin.manifest))) {
+      await syncAgentInstructionContributions(dataDir, plugin.manifest, true);
     }
   }
   return Object.values(registry.plugins).sort((a, b) => a.manifest.displayName.localeCompare(b.manifest.displayName));
@@ -426,7 +562,10 @@ function releasesForEntry(entry: MarketplaceEntry): MarketplaceRelease[] {
 }
 
 function compatibleReleases(entry: MarketplaceEntry): MarketplaceRelease[] {
-  return releasesForEntry(entry).filter((release) => isBrainPilotVersionCompatible(release.manifest.engines?.brainpilot, backendVersion));
+  return releasesForEntry(entry).filter((release) => {
+    const compatibility = compatibilityFor(release.manifest);
+    return !compatibility.issues.some((issue) => ["brainpilot-version", "environment", "protocol"].includes(issue.code) && issue.severity === "error");
+  });
 }
 
 async function downloadRelease(dataDir: string, release: MarketplaceRelease): Promise<PluginBundle> {
@@ -453,8 +592,8 @@ export async function installPlugin(dataDir: string, id: string, requestedVersio
     enabled: false,
     installedAt: new Date().toISOString(),
     activeVersion: release.version,
-    compatibility: compatibilityFor(release.manifest),
   };
+  installed.compatibility = compatibilityFor(release.manifest, { ...registry.plugins, [id]: installed });
   registry.plugins[id] = installed;
   await writeJsonAtomic(registryPath(dataDir), registry);
   return installed;
@@ -502,14 +641,14 @@ export async function updatePlugin(dataDir: string, id: string): Promise<Install
   const release = entry ? nextUpdate(entry, installed.activeVersion) : undefined;
   if (!release) throw new Error("no compatible plugin update is available");
   await installBundle(dataDir, await downloadRelease(dataDir, release));
-  if (installed.enabled) await syncSkillContributions(dataDir, installed.manifest, false);
+  if (installed.enabled) await syncDeclarativeContributions(dataDir, installed.manifest, false);
   const previousVersion = installed.activeVersion;
   installed.manifest = release.manifest;
   installed.activeVersion = release.version;
   installed.previousVersion = previousVersion;
   installed.updatedAt = new Date().toISOString();
-  installed.compatibility = compatibilityFor(release.manifest);
-  if (installed.enabled) await syncSkillContributions(dataDir, installed.manifest, true);
+  installed.compatibility = compatibilityFor(release.manifest, registry.plugins);
+  if (installed.enabled) await syncDeclarativeContributions(dataDir, installed.manifest, true);
   await writeJsonAtomic(registryPath(dataDir), registry);
   await pruneInstalledVersions(dataDir, id, [installed.activeVersion, previousVersion]);
   return installed;
@@ -522,15 +661,16 @@ export async function rollbackPlugin(dataDir: string, id: string): Promise<Insta
   if (!installed.previousVersion) throw new Error("plugin has no previous version to restore");
   const previousManifest = await readInstalledManifest(dataDir, id, installed.previousVersion);
   if (!previousManifest) throw new Error("previous plugin version is no longer installed");
-  if (!isBrainPilotVersionCompatible(previousManifest.engines?.brainpilot, backendVersion)) throw new Error(`plugin requires BrainPilot ${previousManifest.engines?.brainpilot}; current version is ${backendVersion}`);
-  if (installed.enabled) await syncSkillContributions(dataDir, installed.manifest, false);
+  const rollbackCompatibility = compatibilityFor(previousManifest, registry.plugins);
+  if (!rollbackCompatibility.compatible) throw new Error(rollbackCompatibility.issues.map((issue) => issue.message).join(" "));
+  if (installed.enabled) await syncDeclarativeContributions(dataDir, installed.manifest, false);
   const replacedVersion = installed.activeVersion;
   installed.manifest = previousManifest;
   installed.activeVersion = previousManifest.version;
   installed.previousVersion = replacedVersion;
   installed.updatedAt = new Date().toISOString();
-  installed.compatibility = compatibilityFor(previousManifest);
-  if (installed.enabled) await syncSkillContributions(dataDir, installed.manifest, true);
+  installed.compatibility = compatibilityFor(previousManifest, registry.plugins);
+  if (installed.enabled) await syncDeclarativeContributions(dataDir, installed.manifest, true);
   await writeJsonAtomic(registryPath(dataDir), registry);
   return installed;
 }
@@ -539,11 +679,21 @@ export async function setPluginEnabled(dataDir: string, id: string, enabled: boo
   const registry = await readRegistry(dataDir);
   const installed = registry.plugins[id];
   if (!installed) return null;
-  if (enabled && !isBrainPilotVersionCompatible(installed.manifest.engines?.brainpilot, backendVersion)) throw new Error(`plugin requires BrainPilot ${installed.manifest.engines?.brainpilot}; current version is ${backendVersion}`);
-  await syncSkillContributions(dataDir, installed.manifest, enabled);
+  if (enabled) {
+    const prospective = { ...registry.plugins, [id]: { ...installed, enabled: true } };
+    const compatibility = compatibilityFor(installed.manifest, prospective);
+    if (!compatibility.compatible) throw new Error(compatibility.issues.map((issue) => issue.message).join(" "));
+    installed.compatibility = compatibility;
+  }
+  await syncDeclarativeContributions(dataDir, installed.manifest, enabled);
   installed.enabled = enabled;
   await writeJsonAtomic(registryPath(dataDir), registry);
   return installed;
+}
+
+async function syncDeclarativeContributions(dataDir: string, manifest: PluginManifest, enabled: boolean): Promise<void> {
+  await syncSkillContributions(dataDir, manifest, enabled);
+  await syncAgentInstructionContributions(dataDir, manifest, enabled);
 }
 
 async function syncSkillContributions(dataDir: string, manifest: PluginManifest, enabled: boolean): Promise<void> {
@@ -603,11 +753,50 @@ async function pathExists(target: string): Promise<boolean> {
   try { await fs.access(target); return true; } catch { return false; }
 }
 
+function agentInstructionProjectionRoot(dataDir: string, manifest: PluginManifest): string {
+  return path.join(dataDir, "bp_template", "agent-instructions", manifest.id.replace(/[^A-Za-z0-9._-]/g, "_"));
+}
+
+async function syncAgentInstructionContributions(dataDir: string, manifest: PluginManifest, enabled: boolean): Promise<void> {
+  const targetRoot = agentInstructionProjectionRoot(dataDir, manifest);
+  if (!enabled) { await fs.rm(targetRoot, { recursive: true, force: true }); return; }
+  const instructions = manifest.contributes?.agentInstructions ?? [];
+  if (instructions.length === 0) return;
+  const parent = path.dirname(targetRoot);
+  const temporary = path.join(parent, `.${path.basename(targetRoot)}.${randomUUID()}.tmp`);
+  await fs.mkdir(temporary, { recursive: true, mode: 0o700 });
+  try {
+    const installedRoot = path.resolve(installedVersionPath(dataDir, manifest));
+    for (const instruction of instructions) {
+      const source = path.resolve(installedRoot, instruction.entry);
+      if (!source.startsWith(`${installedRoot}${path.sep}`)) throw new Error("agent instruction entry escapes plugin bundle");
+      const target = path.resolve(temporary, instruction.id);
+      if (!target.startsWith(`${temporary}${path.sep}`)) throw new Error("agent instruction id escapes projection");
+      await fs.mkdir(target, { recursive: true, mode: 0o700 });
+      await fs.copyFile(source, path.join(target, "instructions.md"));
+      await fs.writeFile(path.join(target, "metadata.json"), JSON.stringify({
+        pluginId: manifest.id,
+        contributionId: instruction.id,
+        title: instruction.title,
+        targets: instruction.targets,
+        mode: instruction.mode,
+        priority: instruction.priority ?? 0,
+      }, null, 2) + "\n", { mode: 0o600 });
+    }
+    await fs.rm(targetRoot, { recursive: true, force: true });
+    await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+    await fs.rename(temporary, targetRoot);
+  } catch (error) {
+    await fs.rm(temporary, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 export async function uninstallPlugin(dataDir: string, id: string): Promise<boolean> {
   const registry = await readRegistry(dataDir);
   const installed = registry.plugins[id];
   if (!installed) return false;
-  await syncSkillContributions(dataDir, installed.manifest, false);
+  await syncDeclarativeContributions(dataDir, installed.manifest, false);
   delete registry.plugins[id];
   await writeJsonAtomic(registryPath(dataDir), registry);
   await fs.rm(path.join(pluginsDir(dataDir), "installed", installed.manifest.id), { recursive: true, force: true });

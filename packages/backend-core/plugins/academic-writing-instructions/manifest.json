@@ -1,0 +1,21 @@
+{
+  "id": "org.brainpilot.academic-writing-instructions",
+  "version": "0.1.0",
+  "apiVersion": "1",
+  "displayName": "Academic Writing Instructions",
+  "description": "Test plugin that appends evidence-aware writing guidance to Principal and Writer agents.",
+  "categories": ["skills", "other"],
+  "engines": { "brainpilot": ">=0.1.1 <0.2.0" },
+  "protocols": { "agentInstructions": "1" },
+  "environments": ["local", "cloud"],
+  "contributes": {
+    "agentInstructions": [{
+      "id": "evidence-aware-writing",
+      "title": "Evidence-aware academic writing",
+      "entry": "prompts/instructions.md",
+      "targets": ["principal", "writer"],
+      "mode": "append",
+      "priority": 100
+    }]
+  }
+}

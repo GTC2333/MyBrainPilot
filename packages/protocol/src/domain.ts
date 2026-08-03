@@ -519,12 +519,11 @@ export type TraceNode = z.infer<typeof TraceNodeSchema>;
  * Trace Graph V2
  * ------------------------------------------------------------------ *
  *
- * V1 kept parent/child arrays on every node.  They were convenient for the
- * first renderer, but made the persisted graph internally inconsistent after
- * interrupted writes.  V2 keeps every relation in one canonical collection.
- * The legacy TraceNode/TraceGraph definitions above remain the compatibility
- * projection used by older clients and replay bundles; they are never the
- * on-disk source of truth once a graph has been mutated as V2.
+ * V1 kept duplicated parent/child arrays on every node. V2 embeds only the
+ * upstream parent references on each canonical node; child ids and dependency
+ * collections are derived API/UI projections. The legacy TraceNode/TraceGraph
+ * definitions above remain the compatibility view used by older clients and
+ * replay bundles.
  */
 
 export const TraceDependencyOriginSchema = z.enum([
@@ -680,6 +679,8 @@ export type TraceNodeV2 = z.infer<typeof TraceNodeV2Schema>;
 export const TraceMetaSchema = z
   .object({
     sessionId: z.string(),
+    /** Host-managed structural root. It is not a scientific Trace claim. */
+    rootNodeId: z.string().optional(),
     userId: z.string().optional(),
     projectName: z.string().optional(),
     currentFocus: z.string().optional(),
@@ -688,18 +689,33 @@ export const TraceMetaSchema = z
   .passthrough();
 export type TraceMeta = z.infer<typeof TraceMetaSchema>;
 
-export const TraceGraphV2Schema = z.object({
+const TraceDocumentV2Shape = {
   schemaVersion: z.literal("2.0"),
   revision: z.number().int().nonnegative(),
   meta: TraceMetaSchema,
   nodes: z.array(TraceNodeV2Schema),
-  dependencies: z.array(TraceDependencySchema),
-  semanticLinks: z.array(TraceSemanticLinkSchema),
   episodes: z.array(TraceEpisodeSchema),
   artifacts: z.array(TraceArtifactV2Schema),
+};
+
+/** Canonical trace.json shape. Node.parents is the only causal source of truth. */
+export const TraceDocumentV2Schema = z.object({
+  ...TraceDocumentV2Shape,
   /** Host-only embedded journal tail; omitted from API projections. */
   pendingChanges: z.array(TraceChangeSchema).optional(),
 });
+export type TraceDocumentV2 = z.infer<typeof TraceDocumentV2Schema>;
+
+/** API/SSE view. Dependency collections are derived from node.parents. */
+export const TraceGraphViewV2Schema = z.object({
+  ...TraceDocumentV2Shape,
+  dependencies: z.array(TraceDependencySchema),
+  semanticLinks: z.array(TraceSemanticLinkSchema),
+});
+export type TraceGraphViewV2 = z.infer<typeof TraceGraphViewV2Schema>;
+
+/** Backwards-compatible name for the V2 API/SSE view. */
+export const TraceGraphV2Schema = TraceGraphViewV2Schema;
 export type TraceGraphV2 = z.infer<typeof TraceGraphV2Schema>;
 
 /** A V2 SSE update. Snapshot is intentionally supported during transition. */
@@ -719,7 +735,7 @@ export const TraceGraphSchema = z.object({
   revision: z.number().int().nonnegative().optional(),
   meta: TraceMetaSchema,
   nodes: z.array(TraceNodeSchema),
-  /** V2 canonical collections exposed alongside the legacy node projection. */
+  /** V2 derived collections exposed alongside the legacy node projection. */
   dependencies: z.array(TraceDependencySchema).optional(),
   semanticLinks: z.array(TraceSemanticLinkSchema).optional(),
   episodes: z.array(TraceEpisodeSchema).optional(),
@@ -738,6 +754,28 @@ export const SettingsDataSchema = z.object({
 });
 export type SettingsData = z.infer<typeof SettingsDataSchema>;
 
+/**
+ * #377: BYOK annotation on a *preset* MCP server. Hosted deployments inject
+ * presets (e.g. `tavily`) that are metered by an API key: the platform ships a
+ * shared fallback key, and users are encouraged to register their own so usage
+ * bills to them. `kind` is the credential identity the hosted BYOK endpoints are
+ * keyed by (`PUT /api/mcp-servers/byok/:kind`); `keyParam` / `keyHeader` name
+ * the single field the user's key is injected into — exactly one of the two, so
+ * the annotation can never widen into "edit the whole transport".
+ *
+ * Self-hosted builds have no BYOK endpoint and simply ignore the field.
+ */
+export const McpByokInfoSchema = z
+  .object({
+    kind: z.string().trim().min(1),
+    keyParam: z.string().trim().min(1).optional(),
+    keyHeader: z.string().trim().min(1).optional(),
+  })
+  .refine((v) => !(v.keyParam && v.keyHeader), {
+    message: "byok: keyParam and keyHeader are mutually exclusive",
+  });
+export type McpByokInfo = z.infer<typeof McpByokInfoSchema>;
+
 export const McpServerEntrySchema = z.object({
   name: z.string(),
   type: z.enum(["stdio", "http", "sse"]),
@@ -747,6 +785,13 @@ export const McpServerEntrySchema = z.object({
   url: z.string().optional(),
   headers: z.record(z.string(), z.string()).optional(),
   timeout: z.number().optional(),
+  /**
+   * #377: platform-managed entry — the UI must not offer Edit / Delete and must
+   * not surface the raw URL (a hosted preset URL can carry the platform's shared
+   * key). Orthogonal to `byok`: a preset can be read-only without being metered.
+   */
+  readOnly: z.boolean().optional(),
+  byok: McpByokInfoSchema.optional(),
 });
 export type McpServerEntry = z.infer<typeof McpServerEntrySchema>;
 

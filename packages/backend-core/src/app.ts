@@ -19,6 +19,7 @@ import { Hono } from "hono";
 import { serveStatic } from "@hono/node-server/serve-static";
 import {
   RUNTIME_ROUTES,
+  McpByokInfoSchema,
   McpServerConfigSchema,
   ProviderProfileCreateSchema,
   ProviderProfileUpdateSchema,
@@ -41,6 +42,7 @@ import {
   createMcpServer,
   updateMcpServer,
   deleteMcpServer,
+  isReadOnlyMcpServer,
   type StoredProviderProfile,
   readKbApiConfig,
   writeKbApiConfig,
@@ -66,16 +68,28 @@ import {
   isFileContextBridgeEnabled,
   listInstalledPlugins,
   listMarketplace,
+  listMarketplaceSourceStatuses,
   listPluginUpdates,
   listEnabledPreviewers,
   listEnabledPluginApps,
   readEnabledPluginUi,
   readEnabledPluginAsset,
+  preflightPluginCompatibility,
   setPluginEnabled,
   rollbackPlugin,
   uninstallPlugin,
   updatePlugin,
 } from "./plugins.js";
+import {
+  configurePluginService,
+  connectPluginService,
+  listPluginServiceConnections,
+  queryKnowledgeService,
+  removePluginServiceConnections,
+  searchLiteratureService,
+  setLiteratureSubscription,
+  setPluginServiceEnabled,
+} from "./plugin-services.js";
 
 export interface CreateAppOptions {
   orchestrator: Orchestrator;
@@ -255,7 +269,7 @@ export function createApp(options: CreateAppOptions): Hono {
   // `/sessions/:id/files*` routes. `?path=` is carried through verbatim.
   api.get("/sandbox/:id/files", forward("listFiles", { idParam: "id", withQuery: true }));
   api.get("/sandbox/:id/files/content", forward("readFile", { idParam: "id", withQuery: true }));
-  api.get("/sandbox/:id/files/raw", forward("readRawFile", { idParam: "id", withQuery: true }));
+  api.get("/sandbox/:id/files/raw", forward("readRawFile", { idParam: "id", withQuery: true, withRange: true }));
   api.get("/sandbox/:id/files/neuro-preview", forward("previewNeuroFile", { idParam: "id", withQuery: true }));
   api.delete("/sandbox/:id/files", forward("deleteFile", { idParam: "id", withQuery: true }));
   // #47/#256: file upload. A base64 JSON body goes through the buffered
@@ -411,7 +425,8 @@ export function createApp(options: CreateAppOptions): Hono {
 
   // ---- MCP Servers CRUD (disk-backed: bp_template/mcp_servers.json) ----
   api.get("/mcp-servers", async (c) => {
-    return c.json(await readMcpServers(dataDir));
+    const servers = await readMcpServers(dataDir);
+    return c.json(servers.map(toHttpMcpServer));
   });
   api.post("/mcp-servers", async (c) => {
     const body = await safeJson(c);
@@ -442,12 +457,20 @@ export function createApp(options: CreateAppOptions): Hono {
     if (!parsed.success) {
       return c.json({ error: "invalid mcp server config", details: parsed.error.issues }, 400);
     }
-    const entry = await updateMcpServer(dataDir, c.req.param("name"), parsed.data);
+    const name = c.req.param("name");
+    if (await isReadOnlyMcpServer(dataDir, name)) {
+      return c.json({ error: `MCP server "${name}" is platform-managed and cannot be edited` }, 403);
+    }
+    const entry = await updateMcpServer(dataDir, name, parsed.data);
     if (!entry) return c.json({ error: "not found" }, 404);
     return c.json(entry);
   });
   api.delete("/mcp-servers/:name", async (c) => {
-    const ok = await deleteMcpServer(dataDir, c.req.param("name"));
+    const name = c.req.param("name");
+    if (await isReadOnlyMcpServer(dataDir, name)) {
+      return c.json({ error: `MCP server "${name}" is platform-managed and cannot be deleted` }, 403);
+    }
+    const ok = await deleteMcpServer(dataDir, name);
     if (!ok) return c.json({ error: "not found" }, 404);
     return c.body(null, 204);
   });
@@ -457,11 +480,58 @@ export function createApp(options: CreateAppOptions): Hono {
   // Installed UI is served only for enabled previewers and executes in the
   // browser's sandboxed iframe host, never inside this backend process.
   api.get("/plugins/marketplace", async (c) => c.json(await listMarketplace(dataDir)));
+  api.get("/plugins/sources", async (c) => c.json(await listMarketplaceSourceStatuses(dataDir)));
   api.get("/plugins/installed", async (c) => c.json(await listInstalledPlugins(dataDir)));
   api.get("/plugins/updates", async (c) => c.json(await listPluginUpdates(dataDir)));
+  api.get("/plugins/compatibility", async (c) => {
+    try {
+      const version = c.req.query("brainpilotVersion") ?? pkg.version;
+      const requestedEnvironment = c.req.query("environment");
+      const environment = requestedEnvironment === "cloud" || requestedEnvironment === "browser" ? requestedEnvironment : "local";
+      return c.json(await preflightPluginCompatibility(dataDir, version, environment));
+    } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
+  });
   api.get("/plugins/enabled-previewers", async (c) => c.json(await listEnabledPreviewers(dataDir)));
   api.get("/plugins/enabled-apps", async (c) => c.json(await listEnabledPluginApps(dataDir)));
   api.get("/plugins/file-context-enabled", async (c) => c.json({ enabled: await isFileContextBridgeEnabled(dataDir) }));
+  api.get("/plugins/services", async (c) => c.json(await listPluginServiceConnections(dataDir)));
+  api.put("/plugins/services/:pluginId/:contributionId", async (c) => {
+    try {
+      const body = await safeJson(c);
+      if (typeof body.baseUrl !== "string") return c.json({ error: "baseUrl is required" }, 400);
+      return c.json(await configurePluginService(dataDir, c.req.param("pluginId"), c.req.param("contributionId"), body.baseUrl));
+    } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
+  });
+  api.post("/plugins/services/:pluginId/:contributionId/subscribe", async (c) => {
+    try {
+      const body = await safeJson(c);
+      return c.json(await setLiteratureSubscription(dataDir, c.req.param("pluginId"), c.req.param("contributionId"), body.subscribed === true));
+    } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
+  });
+  api.post("/plugins/services/:pluginId/:contributionId/connect", async (c) => {
+    try { return c.json(await connectPluginService(dataDir, c.req.param("pluginId"), c.req.param("contributionId"))); }
+    catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
+  });
+  api.put("/plugins/services/:pluginId/:contributionId/enabled", async (c) => {
+    try {
+      const body = await safeJson(c);
+      return c.json(await setPluginServiceEnabled(dataDir, c.req.param("pluginId"), c.req.param("contributionId"), body.enabled === true));
+    } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
+  });
+  api.post("/plugins/services/:pluginId/:contributionId/query", async (c) => {
+    try {
+      const body = await safeJson(c);
+      if (typeof body.query !== "string") return c.json({ error: "query is required" }, 400);
+      return c.json(await queryKnowledgeService(dataDir, c.req.param("pluginId"), c.req.param("contributionId"), { query: body.query, ...(typeof body.collectionId === "string" ? { collectionId: body.collectionId } : {}), ...(typeof body.limit === "number" ? { limit: body.limit } : {}) }));
+    } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
+  });
+  api.post("/plugins/services/:pluginId/:contributionId/search", async (c) => {
+    try {
+      const body = await safeJson(c);
+      if (typeof body.query !== "string") return c.json({ error: "query is required" }, 400);
+      return c.json(await searchLiteratureService(dataDir, c.req.param("pluginId"), c.req.param("contributionId"), { query: body.query, ...(typeof body.limit === "number" ? { limit: body.limit } : {}) }));
+    } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
+  });
   api.get("/plugins/:id/:version/ui", async (c) => {
     const html = await readEnabledPluginUi(dataDir, c.req.param("id"), c.req.param("version"));
     if (html === null) return c.json({ error: "enabled plugin UI not found" }, 404);
@@ -535,8 +605,10 @@ export function createApp(options: CreateAppOptions): Hono {
     }
   });
   api.delete("/plugins/:id", async (c) => {
-    const deleted = await uninstallPlugin(dataDir, c.req.param("id"));
+    const id = c.req.param("id");
+    const deleted = await uninstallPlugin(dataDir, id);
     if (!deleted) return c.json({ error: "plugin not installed" }, 404);
+    await removePluginServiceConnections(dataDir, id);
     return c.body(null, 204);
   });
 
@@ -900,7 +972,7 @@ export function createApp(options: CreateAppOptions): Hono {
 
   function forward(
     route: keyof typeof RUNTIME_ROUTES,
-    opts: { idParam?: string; params?: Record<string, string>; withBody?: boolean; withQuery?: boolean } = {},
+    opts: { idParam?: string; params?: Record<string, string>; withBody?: boolean; withQuery?: boolean; withRange?: boolean } = {},
   ) {
     return async (c: import("hono").Context) => {
       const rc = await getClient(c);
@@ -913,6 +985,8 @@ export function createApp(options: CreateAppOptions): Hono {
       const headers: Record<string, string> = {};
       const ct = c.req.header("content-type");
       if (ct) headers["content-type"] = ct;
+      const range = opts.withRange ? c.req.header("range") : undefined;
+      if (range) headers.range = range;
       const query = opts.withQuery ? new URL(c.req.url).search.replace(/^\?/, "") : undefined;
       const upstream = await rc.forward(route, {
         params,
@@ -963,6 +1037,44 @@ async function safeJson(c: import("hono").Context): Promise<Record<string, unkno
 function maskKey(key: string): string {
   if (!key) return "";
   return key.length <= 8 ? "****" : `${key.slice(0, 4)}…${key.slice(-4)}`;
+}
+
+/**
+ * Stored MCP entry -> browser-safe HTTP shape.
+ *
+ * A platform-managed preset can contain a shared credential anywhere in its
+ * transport (URL userinfo/query/path, headers, stdio args, or env). The SPA only
+ * needs an endpoint host plus the preset/BYOK annotations, so managed entries
+ * cross the HTTP boundary through a strict allowlist. The full transport remains
+ * untouched on disk for the runtime.
+ */
+function toHttpMcpServer(
+  entry: { name: string } & Record<string, unknown>,
+): Record<string, unknown> {
+  if (entry.readOnly !== true) return entry;
+
+  const safe: Record<string, unknown> = {
+    name: entry.name,
+    type: entry.type,
+    readOnly: true,
+  };
+
+  if (typeof entry.timeout === "number") safe.timeout = entry.timeout;
+
+  const byok = McpByokInfoSchema.safeParse(entry.byok);
+  if (byok.success) safe.byok = byok.data;
+
+  if ((entry.type === "http" || entry.type === "sse") && typeof entry.url === "string") {
+    try {
+      const url = new URL(entry.url);
+      if (url.protocol === "http:" || url.protocol === "https:") safe.url = url.origin;
+    } catch {
+      // Invalid managed URLs are omitted: echoing the raw value could disclose a
+      // credential, while the UI already has a localized managed-endpoint fallback.
+    }
+  }
+
+  return safe;
 }
 
 /** Stored profile → masked HTTP shape the SPA's normalizeProviderProfile reads. */

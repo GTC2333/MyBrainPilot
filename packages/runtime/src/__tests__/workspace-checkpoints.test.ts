@@ -97,6 +97,48 @@ describe("WorkspaceCheckpointStore", () => {
 
     const reloaded = new WorkspaceCheckpointStore("s1", workspace, state);
     expect((await reloaded.refs([first.id, second.id, third.id])).map((item) => item.id)).toEqual([first.id, second.id, third.id]);
+    const index = JSON.parse(await readFile(join(state, "workspace-checkpoints.json"), "utf8")) as {
+      version: number;
+      checkpoints: Record<string, Record<string, unknown>>;
+    };
+    expect(index.version).toBe(2);
+    expect(Object.values(index.checkpoints).every((record) => !("files" in record))).toBe(true);
+  });
+
+  it("stops adding snapshots after the repository quota is reached", async () => {
+    const { workspace, state } = await fixture();
+    await writeFile(join(workspace, "value.txt"), "one\n", "utf8");
+    const store = new WorkspaceCheckpointStore("s1", workspace, state, { maxRepositoryBytes: 1024 });
+    expect((await store.capture("principal")).status).toBe("ready");
+    const blocked = await store.capture("principal");
+    expect(blocked.status).toBe("failed");
+    expect(blocked.error).toContain("repository quota exceeded");
+  });
+
+  it("migrates a V1 index without retaining duplicated file lists", async () => {
+    const { workspace, state, store } = await fixture();
+    await writeFile(join(workspace, "value.txt"), "old\n", "utf8");
+    const target = await store.capture("principal");
+    const indexPath = join(state, "workspace-checkpoints.json");
+    const legacy = JSON.parse(await readFile(indexPath, "utf8")) as {
+      version: number;
+      checkpoints: Record<string, Record<string, unknown>>;
+    };
+    legacy.version = 1;
+    legacy.checkpoints[target.id]!.files = ["value.txt"];
+    await writeFile(indexPath, JSON.stringify(legacy, null, 2), "utf8");
+    await writeFile(join(workspace, "value.txt"), "new\n", "utf8");
+
+    const reloaded = new WorkspaceCheckpointStore("s1", workspace, state);
+    const preview = await reloaded.preview(target.id);
+    await reloaded.restore(target.id, preview!.stateToken);
+    expect(await readFile(join(workspace, "value.txt"), "utf8")).toBe("old\n");
+    const migrated = JSON.parse(await readFile(indexPath, "utf8")) as {
+      version: number;
+      checkpoints: Record<string, Record<string, unknown>>;
+    };
+    expect(migrated.version).toBe(2);
+    expect(Object.values(migrated.checkpoints).every((record) => !("files" in record))).toBe(true);
   });
 
   it("never overwrites a path that is ignored at restore time", async () => {

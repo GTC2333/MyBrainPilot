@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TraceGraph, TraceNode } from "@brainpilot/protocol";
+import { TraceDocumentV2Schema } from "@brainpilot/protocol";
 import { GraphOfTrace } from "../trace.js";
 
 function legacyNode(id: string, createdAt: string, parents: TraceNode["parents"] = []): TraceNode {
@@ -32,6 +33,67 @@ function v1Graph(): TraceGraph {
 }
 
 describe("TraceGraphV2 storage and migration", () => {
+  it("creates one protected session root and uses it as the confirmed fallback parent", () => {
+    const graph = new GraphOfTrace("s");
+    const initial = graph.getGraphV2();
+    const rootId = initial.meta.rootNodeId!;
+    expect(initial.nodes).toEqual([
+      expect.objectContaining({ id: rootId, type: "session_start", reviewConclusion: "approved", revoked: false, parents: [] }),
+    ]);
+
+    const evidence = graph.createNode({ title: "Evidence" });
+    const conclusion = graph.createNode({ title: "Conclusion" });
+    expect(graph.getNode(evidence.id)?.parentIds).toEqual([rootId]);
+    expect(graph.getNode(conclusion.id)?.parentIds).toEqual([rootId]);
+    expect(graph.listPendingAuditTargets().some((target) => target.nodeId === rootId)).toBe(false);
+    expect(graph.updateNode(rootId, { title: "Changed" })).toBeUndefined();
+    expect(graph.review(rootId, "reject", "not allowed", { type: "agent", name: "auditor" })).toBe(false);
+    expect(graph.getCausalRollbackPlan(rootId)).toBeUndefined();
+
+    expect(graph.proposeCausalParent(conclusion.id, evidence.id, "The conclusion consumes this evidence.", { type: "agent", name: "trace" })).toBe(true);
+    expect(graph.getNode(conclusion.id)?.parentIds).toEqual([rootId]);
+    expect(graph.review(conclusion.id, "approve", "Direct evidentiary support confirmed.", { type: "agent", name: "auditor" }, evidence.id)).toBe(true);
+    expect(graph.getNode(conclusion.id)?.parentIds).toEqual([evidence.id]);
+
+    expect(graph.review(conclusion.id, "uncertain", "Support is no longer confirmed.", { type: "agent", name: "auditor" }, evidence.id)).toBe(true);
+    expect(graph.getNode(conclusion.id)?.parentIds).toEqual([rootId]);
+  });
+
+  it("repairs rootless and cyclic canonical V2 data into one root-reachable active DAG", () => {
+    const graph = new GraphOfTrace("s");
+    graph.load({
+      schemaVersion: "2.0",
+      revision: 4,
+      meta: { sessionId: "s", createdAt: "2026-01-01T00:00:00.000Z" },
+      nodes: [
+        { id: "a", title: "A", type: "task", status: "completed", toolCalls: [], artifactIds: [], episodeTags: [], records: [], parents: [{ nodeId: "b", conclusion: "confirmed" }], executionResult: "completed", revoked: false, reviewConclusion: "approved" },
+        { id: "b", title: "B", type: "task", status: "completed", toolCalls: [], artifactIds: [], episodeTags: [], records: [], parents: [{ nodeId: "a", conclusion: "confirmed" }], executionResult: "completed", revoked: false, reviewConclusion: "approved" },
+        { id: "orphan", title: "Orphan", type: "task", status: "completed", toolCalls: [], artifactIds: [], episodeTags: [], records: [], parents: [{ nodeId: "missing", conclusion: "confirmed" }], executionResult: "completed", revoked: false, reviewConclusion: "approved" },
+      ],
+      dependencies: [], semanticLinks: [], episodes: [], artifacts: [],
+    });
+
+    const normalized = graph.getGraphV2();
+    const rootId = normalized.meta.rootNodeId!;
+    const activeParents = new Map(normalized.nodes.map((node) => [
+      node.id,
+      node.parents.filter((parent) => parent.conclusion === "confirmed").map((parent) => parent.nodeId),
+    ]));
+    const reachesRoot = (start: string): boolean => {
+      const seen = new Set<string>();
+      const visit = (id: string): boolean => {
+        if (id === rootId) return true;
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return (activeParents.get(id) ?? []).some(visit);
+      };
+      return visit(start);
+    };
+    expect(normalized.nodes.filter((node) => node.id !== rootId).every((node) => reachesRoot(node.id))).toBe(true);
+    expect(normalized.nodes.flatMap((node) => node.parents).some((parent) => parent.reason?.includes("confirmed cycle rejected"))).toBe(true);
+    expect(graph.getNode("orphan")?.parentIds).toEqual([rootId]);
+  });
+
   it("normalizes V1 in memory without writing, then makes one backup and atomically writes V2 on mutation", async () => {
     const root = await mkdtemp(join(tmpdir(), "bp-trace-v2-"));
     const tracePath = join(root, "trace.json");
@@ -49,9 +111,9 @@ describe("TraceGraphV2 storage and migration", () => {
     expect(normalized.nodes.every((node) => Array.isArray(node.parents) && !("parentIds" in node) && !("childIds" in node))).toBe(true);
     expect(normalized.nodes.find((node) => node.id === "b")?.parents).toContainEqual(expect.objectContaining({ nodeId: "a", conclusion: "uncertain" }));
     expect(normalized.dependencies).toEqual(expect.arrayContaining([
-      expect.objectContaining({ prerequisiteId: "a", dependentId: "b", origin: "trace", state: "proposed" }),
-      expect.objectContaining({ prerequisiteId: "b", dependentId: "c", origin: "trace", state: "proposed" }),
-      expect.objectContaining({ prerequisiteId: "c", dependentId: "d", origin: "trace", state: "proposed" }),
+      expect.objectContaining({ prerequisiteId: "a", dependentId: "b", origin: "legacy", state: "proposed" }),
+      expect.objectContaining({ prerequisiteId: "b", dependentId: "c", origin: "host", state: "active" }),
+      expect.objectContaining({ prerequisiteId: "c", dependentId: "d", origin: "legacy", state: "proposed" }),
     ]));
     expect(normalized.semanticLinks).toEqual([]);
     const secondRead = new GraphOfTrace("s");
@@ -67,6 +129,7 @@ describe("TraceGraphV2 storage and migration", () => {
     expect(JSON.stringify(persisted)).toContain('"parents"');
     expect(persisted).not.toHaveProperty("dependencies");
     expect(persisted).not.toHaveProperty("semanticLinks");
+    expect(TraceDocumentV2Schema.safeParse(persisted).success).toBe(true);
     expect(JSON.parse(await readFile(join(root, "trace.v1.json.bak"), "utf8"))).toEqual(original);
 
     graph.createNode({ title: "second V2 write" });

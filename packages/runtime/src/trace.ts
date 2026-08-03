@@ -21,6 +21,7 @@ import type {
   TraceDependencyState,
   TraceEpisode,
   TraceGraph,
+  TraceDocumentV2,
   TraceGraphV2,
   TraceNode,
   TraceNodeConfidence,
@@ -199,6 +200,7 @@ export class GraphOfTrace {
     private readonly onDelta?: (delta: TraceDeltaV2) => void,
   ) {
     this.meta = { sessionId, createdAt: now() };
+    this.ensureSessionRoot();
   }
 
   createNode(input: {
@@ -230,6 +232,7 @@ export class GraphOfTrace {
     confidenceReason?: string;
     changeActor?: TraceChangeActor;
   }): TraceNode {
+    this.ensureSessionRoot();
     const id = input.id ?? `node_${randomUUID()}`;
     if (this.nodes.has(id)) throw new Error(`trace node already exists: ${id}`);
     const createdAt = now();
@@ -288,6 +291,7 @@ export class GraphOfTrace {
     for (const parent of input.parents ?? []) {
       this.addLegacyRelationInternal(parent.id, id, parent.relation, parent.explanation, "trace");
     }
+    this.normalizeCausalGraph();
     this.lastNodeId = id;
     this.commit("created", id, {
       actor: input.changeActor ?? { type: "host" },
@@ -330,7 +334,7 @@ export class GraphOfTrace {
    */
   updateNode(id: string, updates: Partial<TraceNode>, actor: TraceChangeActor = { type: "host" }): TraceNode | undefined {
     const node = this.nodes.get(id);
-    if (!node) return undefined;
+    if (!node || this.isSessionRoot(id)) return undefined;
     const patch = updates as Record<string, unknown>;
     const before = {
       confidence: node.confidence,
@@ -391,6 +395,7 @@ export class GraphOfTrace {
       node.reviewConclusion = "unreviewed";
       delete node.reviewReason;
     }
+    this.normalizeCausalGraph();
     node.updatedAt = now();
     this.commit("updated", id, {
       actor,
@@ -405,7 +410,7 @@ export class GraphOfTrace {
 
   appendRecord(id: string, record: TraceNodeRecord, actor: TraceChangeActor): TraceNode | undefined {
     const node = this.nodes.get(id);
-    if (!node || node.revoked) return undefined;
+    if (!node || node.revoked || this.isSessionRoot(id)) return undefined;
     const duplicate = node.records.some((item) =>
       item.sourceAgent === record.sourceAgent &&
       item.createdAt === record.createdAt &&
@@ -425,7 +430,7 @@ export class GraphOfTrace {
   proposeCausalParent(childNodeId: string, parentNodeId: string, reason: string, actor: TraceChangeActor): boolean {
     const child = this.nodes.get(childNodeId);
     const parent = this.nodes.get(parentNodeId);
-    if (!child || !parent || child.revoked || parent.revoked || childNodeId === parentNodeId) return false;
+    if (!child || !parent || child.revoked || parent.revoked || this.isSessionRoot(childNodeId) || this.isSessionRoot(parentNodeId) || childNodeId === parentNodeId) return false;
     const existing = child.parents.find((item) => item.nodeId === parentNodeId);
     if (existing?.conclusion === "rejected") return false;
     const before = existing ? clone(existing) : undefined;
@@ -458,7 +463,7 @@ export class GraphOfTrace {
     expectedFingerprint?: string,
   ): boolean {
     const node = this.nodes.get(nodeId);
-    if (!node || node.revoked) return false;
+    if (!node || node.revoked || this.isSessionRoot(nodeId)) return false;
     if (expectedFingerprint && this.auditFingerprint(nodeId, parentNodeId) !== expectedFingerprint) return false;
     if (!parentNodeId) {
       const before = node.reviewConclusion;
@@ -475,6 +480,7 @@ export class GraphOfTrace {
       });
       return true;
     }
+    if (this.isSessionRoot(parentNodeId)) return false;
     const parent = this.nodes.get(parentNodeId);
     const ref = node.parents.find((item) => item.nodeId === parentNodeId);
     if (!parent || parent.revoked || !ref) return false;
@@ -483,7 +489,7 @@ export class GraphOfTrace {
     const before = ref.conclusion;
     ref.conclusion = conclusion === "approve" ? "confirmed" : conclusion === "reject" ? "rejected" : "uncertain";
     ref.reason = reason;
-    this.syncCompatibilityDependency(parentNodeId, nodeId, ref.conclusion, reason);
+    this.normalizeCausalGraph();
     node.updatedAt = now();
     this.commit("updated", nodeId, {
       actor,
@@ -500,7 +506,7 @@ export class GraphOfTrace {
     const selected = nodeIds ? new Set(nodeIds) : undefined;
     const targets: TraceAuditTarget[] = [];
     for (const node of this.nodes.values()) {
-      if (node.revoked || (selected && !selected.has(node.id))) continue;
+      if (node.revoked || this.isSessionRoot(node.id) || (selected && !selected.has(node.id))) continue;
       if (node.reviewConclusion === "unreviewed") {
         targets.push({ nodeId: node.id, fingerprint: this.auditFingerprint(node.id)! });
       }
@@ -550,7 +556,7 @@ export class GraphOfTrace {
 
   /** Strict downstream closure used by semantic/causal workspace rollback. */
   getCausalRollbackPlan(targetNodeId: string): { affectedNodeIds: string[]; checkpointIds: string[] } | undefined {
-    if (!this.nodes.has(targetNodeId) || this.nodes.get(targetNodeId)?.revoked) return undefined;
+    if (!this.nodes.has(targetNodeId) || this.nodes.get(targetNodeId)?.revoked || this.isSessionRoot(targetNodeId)) return undefined;
     const visited = new Set<string>([targetNodeId]);
     const queue = [targetNodeId];
     const affected: string[] = [];
@@ -582,9 +588,10 @@ export class GraphOfTrace {
     const previous: Record<string, boolean> = {};
     for (const id of nodeIds) {
       const node = this.nodes.get(id);
-      if (!node) continue;
+      if (!node || this.isSessionRoot(id)) continue;
       previous[id] = node.revoked;
       node.revoked = true;
+      this.normalizeCausalGraph();
       node.updatedAt = now();
       this.commit("updated", id, {
         actor: { type: "user" },
@@ -601,8 +608,9 @@ export class GraphOfTrace {
   restoreNodeStatuses(statuses: Record<string, boolean>): void {
     for (const [id, revoked] of Object.entries(statuses)) {
       const node = this.nodes.get(id);
-      if (!node) continue;
+      if (!node || this.isSessionRoot(id)) continue;
       node.revoked = revoked;
+      this.normalizeCausalGraph();
       node.updatedAt = now();
       this.commit("updated", id, {
         actor: { type: "user" },
@@ -651,6 +659,7 @@ export class GraphOfTrace {
   proposeDependency(input: TraceDependencyInput): { ok: boolean; dependency?: TraceDependency; reason?: string; error?: string } {
     const result = this.proposeDependencyInternal(input);
     if (!result.ok) return { ...result, error: result.reason };
+    this.normalizeCausalGraph();
     this.commit("updated", input.dependentId);
     return { ok: true, dependency: clone(result.dependency!) };
   }
@@ -658,7 +667,8 @@ export class GraphOfTrace {
   /** User decision endpoint: accepted -> active/high; rejected is a tombstone. */
   decideDependency(id: string, decision: "accept" | "reject", reason?: string): TraceDependency | undefined {
     const dependency = this.dependencies.get(id);
-    if (!dependency) return undefined;
+    if (!dependency || this.isSessionRoot(dependency.prerequisiteId) || this.isSessionRoot(dependency.dependentId)) return undefined;
+    if (decision === "accept" && this.wouldCreateConfirmedCycle(dependency.prerequisiteId, dependency.dependentId)) return undefined;
     dependency.state = decision === "accept" ? "active" : "rejected";
     dependency.confidence = decision === "accept" ? "high" : dependency.confidence;
     dependency.evidence = this.mergeEvidence(dependency.evidence, [{
@@ -675,6 +685,7 @@ export class GraphOfTrace {
       parentRef.conclusion = decision === "accept" ? "confirmed" : "rejected";
       if (reason) parentRef.reason = reason;
     }
+    this.normalizeCausalGraph();
     this.commit("updated", dependency.dependentId, {
       actor: { type: "user" },
       action: "parent_reviewed",
@@ -858,7 +869,7 @@ export class GraphOfTrace {
     const needle = query.trim().toLocaleLowerCase();
     const max = Math.max(1, Math.min(50, Math.trunc(limit)));
     const results = [...this.nodes.values()].filter((node) => {
-      if (node.revoked) return false;
+      if (node.revoked || this.isSessionRoot(node.id)) return false;
       if (!needle) return true;
       const text = [node.title, node.description, node.reason, node.context, node.report?.summary, node.report?.content]
         .filter(Boolean).join("\n").toLocaleLowerCase();
@@ -918,7 +929,7 @@ export class GraphOfTrace {
   }
 
   /** Disk shape: embedded parents are canonical; legacy edge collections stay out. */
-  private getPersistedGraph(pendingChanges: TraceChange[] = []): Record<string, unknown> {
+  private getPersistedGraph(pendingChanges: TraceChange[] = []): TraceDocumentV2 {
     const { dependencies: _dependencies, semanticLinks: _semanticLinks, ...canonical } = this.getGraphV2();
     return {
       ...canonical,
@@ -1032,7 +1043,7 @@ export class GraphOfTrace {
    * first V2 mutation later makes `trace.v1.json.bak` and atomically replaces
    * trace.json with the canonical V2 representation.
    */
-  load(graph: TraceGraph | TraceGraphV2 | unknown): void {
+  load(graph: TraceGraph | TraceGraphV2 | TraceDocumentV2 | unknown): void {
     const raw = asRecord(graph);
     this.clear();
     if (raw.schemaVersion === "2.0") {
@@ -1045,6 +1056,7 @@ export class GraphOfTrace {
       this.loadedV1 = true;
       this.wroteV2AfterV1 = false;
     }
+    this.normalizeCausalGraph();
     this.refreshLastNode();
   }
 
@@ -1184,7 +1196,7 @@ export class GraphOfTrace {
     // Semantic links are not causal and are intentionally not part of the new
     // graph. The untouched legacy file/one-time backup remains their archive.
     this.semanticLinks.clear();
-    this.rebuildCompatibilityDependencies();
+    this.normalizeCausalGraph();
     for (const item of Array.isArray(raw.episodes) ? raw.episodes : []) {
       const episode = asRecord(item);
       const id = asString(episode.id);
@@ -1316,7 +1328,7 @@ export class GraphOfTrace {
       }
     }
     this.semanticLinks.clear();
-    this.rebuildCompatibilityDependencies();
+    this.normalizeCausalGraph();
     this.revision = 0;
   }
 
@@ -1420,6 +1432,7 @@ export class GraphOfTrace {
     const prerequisiteId = input.prerequisiteId;
     const dependentId = input.dependentId;
     if (!this.nodes.has(prerequisiteId) || !this.nodes.has(dependentId)) return { ok: false, reason: "node not found" };
+    if (this.isSessionRoot(prerequisiteId) || this.isSessionRoot(dependentId)) return { ok: false, reason: "session root relations are Host-managed" };
     if (prerequisiteId === dependentId || this.wouldCreateCycle(prerequisiteId, dependentId)) return { ok: false, reason: "dependency cycle rejected" };
     const id = stableId("dependency", prerequisiteId, dependentId);
     const existing = this.dependencies.get(id);
@@ -1456,7 +1469,11 @@ export class GraphOfTrace {
   private syncParentFromDependency(dependency: TraceDependency): void {
     const node = this.nodes.get(dependency.dependentId);
     if (!node) return;
-    const conclusion: TraceCausalParent["conclusion"] = dependency.state === "active" && (dependency.origin === "user" || dependency.origin === "explicit")
+    const conclusion: TraceCausalParent["conclusion"] = dependency.state === "active" && (
+      dependency.origin === "user" ||
+      dependency.origin === "explicit" ||
+      (dependency.origin === "host" && isDeterministicHostEvidence(dependency.evidence))
+    )
       ? "confirmed"
       : dependency.state === "rejected"
         ? "rejected"
@@ -1499,6 +1516,147 @@ export class GraphOfTrace {
     );
     if (sources.size >= 2) dependency.confidence = "medium";
     dependency.state = "proposed";
+  }
+
+  /**
+   * Create the one Host-owned structural root for this session. The root is a
+   * container/initial condition, not a scientific claim, so it is pre-approved
+   * and never enters the Auditor queue.
+   */
+  private ensureSessionRoot(): TraceNodeV2 {
+    const configured = typeof this.meta.rootNodeId === "string" ? this.meta.rootNodeId : undefined;
+    const baseId = configured ?? stableId("node_session_start", this.sessionId);
+    let id = baseId;
+    let suffix = 0;
+    while (this.nodes.has(id) && this.nodes.get(id)?.type !== "session_start") {
+      suffix++;
+      id = `${baseId}_${suffix}`;
+    }
+    this.meta.rootNodeId = id;
+    const existing = this.nodes.get(id);
+    const stamp = existing?.createdAt ?? this.meta.createdAt ?? now();
+    const root: TraceNodeV2 = existing ?? {
+      id,
+      title: "Session Start",
+      type: "session_start",
+      status: "completed",
+      agent: "host",
+      description: "Initial context and structural root for this session.",
+      createdAt: stamp,
+      updatedAt: stamp,
+      toolCalls: [],
+      artifactIds: [],
+      episodeTags: [],
+      records: [],
+      parents: [],
+      executionResult: "completed",
+      revoked: false,
+      confidence: "high",
+      confidenceReason: "Created deterministically by the Host for this session.",
+      reviewConclusion: "approved",
+      reviewReason: "System structural node; no scientific review required.",
+    };
+    root.title = "Session Start";
+    root.type = "session_start";
+    root.status = "completed";
+    root.agent = "host";
+    root.parents = [];
+    root.executionResult = "completed";
+    root.revoked = false;
+    root.reviewConclusion = "approved";
+    this.nodes.set(id, root);
+    return root;
+  }
+
+  private isSessionRoot(nodeId: string): boolean {
+    return nodeId === this.meta.rootNodeId;
+  }
+
+  /**
+   * Enforce the official active DAG after creates, reviews, restores and loads.
+   * Candidate/rejected relations remain review history; only confirmed active
+   * parents participate in cycle and reachability checks.
+   */
+  private normalizeCausalGraph(): void {
+    const root = this.ensureSessionRoot();
+
+    // Remove malformed references and duplicate parent entries first. A
+    // rejected tombstone wins ties so a malformed duplicate cannot silently
+    // resurrect a relation that was explicitly rejected.
+    for (const node of this.nodes.values()) {
+      if (node.id === root.id) {
+        node.parents = [];
+        continue;
+      }
+      const deduplicated = new Map<string, TraceCausalParent>();
+      for (const parent of node.parents) {
+        if (!this.nodes.has(parent.nodeId) || parent.nodeId === node.id) continue;
+        const current = deduplicated.get(parent.nodeId);
+        if (!current || parent.conclusion === "rejected") deduplicated.set(parent.nodeId, parent);
+      }
+      node.parents = [...deduplicated.values()];
+    }
+
+    // Accept confirmed edges in stable insertion order, demoting only the edge
+    // that would close a cycle. This also repairs manually edited/corrupt V2.
+    const outgoing = new Map<string, Set<string>>();
+    const hasPath = (fromId: string, targetId: string): boolean => {
+      const seen = new Set<string>();
+      const visit = (id: string): boolean => {
+        if (id === targetId) return true;
+        if (seen.has(id)) return false;
+        seen.add(id);
+        for (const childId of outgoing.get(id) ?? []) {
+          if (visit(childId)) return true;
+        }
+        return false;
+      };
+      return visit(fromId);
+    };
+    for (const node of this.nodes.values()) {
+      if (node.revoked || node.id === root.id) continue;
+      for (const parent of node.parents) {
+        if (parent.conclusion !== "confirmed") continue;
+        const parentNode = this.nodes.get(parent.nodeId);
+        if (!parentNode || parentNode.revoked) continue;
+        if (hasPath(node.id, parent.nodeId)) {
+          parent.conclusion = "uncertain";
+          parent.reason = parent.reason
+            ? `${parent.reason} (Demoted by Host: confirmed cycle rejected.)`
+            : "Demoted by Host: confirmed cycle rejected.";
+          continue;
+        }
+        const children = outgoing.get(parent.nodeId) ?? new Set<string>();
+        children.add(node.id);
+        outgoing.set(parent.nodeId, children);
+      }
+    }
+
+    // A real confirmed parent replaces the temporary root link. Otherwise the
+    // Host supplies the root as an immediately confirmed fallback.
+    for (const node of this.nodes.values()) {
+      if (node.revoked || node.id === root.id) continue;
+      const hasRealConfirmedParent = node.parents.some((parent) => {
+        const parentNode = this.nodes.get(parent.nodeId);
+        return parent.nodeId !== root.id && parent.conclusion === "confirmed" && parentNode && !parentNode.revoked;
+      });
+      if (hasRealConfirmedParent) {
+        node.parents = node.parents.filter((parent) => parent.nodeId !== root.id);
+      } else {
+        const rootRef = node.parents.find((parent) => parent.nodeId === root.id);
+        if (rootRef) {
+          rootRef.conclusion = "confirmed";
+          rootRef.reason = "No more specific confirmed causal parent; attached to the session root by the Host.";
+        } else {
+          node.parents.unshift({
+            nodeId: root.id,
+            conclusion: "confirmed",
+            reason: "No more specific confirmed causal parent; attached to the session root by the Host.",
+          });
+        }
+      }
+    }
+    this.rebuildCompatibilityDependencies();
   }
 
   private wouldCreateCycle(prerequisiteId: string, dependentId: string): boolean {
@@ -1545,7 +1703,8 @@ export class GraphOfTrace {
     const state: TraceDependencyState = conclusion === "confirmed" ? "active" : conclusion === "rejected" ? "rejected" : "proposed";
     if (existing) {
       existing.state = state;
-      existing.confidence = conclusion === "confirmed" ? "high" : "low";
+      if (conclusion === "confirmed") existing.confidence = "high";
+      else if (conclusion === "uncertain") existing.confidence = "low";
       if (reason) existing.reason = reason;
       existing.updatedAt = stamp;
       return;
@@ -1566,12 +1725,16 @@ export class GraphOfTrace {
 
   /** Rebuild the legacy read model exclusively from embedded node parents. */
   private rebuildCompatibilityDependencies(): void {
-    this.dependencies.clear();
+    const retained = new Set<string>();
     for (const node of this.nodes.values()) {
       for (const parent of node.parents) {
         if (!this.nodes.has(parent.nodeId) || parent.nodeId === node.id) continue;
+        retained.add(stableId("dependency", parent.nodeId, node.id));
         this.syncCompatibilityDependency(parent.nodeId, node.id, parent.conclusion, parent.reason, node.updatedAt ?? node.createdAt);
       }
+    }
+    for (const id of this.dependencies.keys()) {
+      if (!retained.has(id)) this.dependencies.delete(id);
     }
   }
 
@@ -1738,6 +1901,7 @@ export class GraphOfTrace {
   private refreshLastNode(): void {
     let last: TraceNodeV2 | undefined;
     for (const node of this.nodes.values()) {
+      if (this.isSessionRoot(node.id)) continue;
       if (!last || (node.createdAt ?? "") >= (last.createdAt ?? "")) last = node;
     }
     this.lastNodeId = last?.id;

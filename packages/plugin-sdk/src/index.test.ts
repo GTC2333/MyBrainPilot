@@ -25,4 +25,19 @@ describe("plugin SDK compatibility", () => {
     expect(parsePublishablePluginManifest(base)).toBeNull();
     expect(parsePublishablePluginManifest({ ...base, engines: { brainpilot: ">=0.1.1 <0.2.0" } })).not.toBeNull();
   });
+
+  it("validates agent instructions and range-backed dataset previews", () => {
+    const manifest = parsePluginManifest({
+      ...base,
+      protocols: { preview: "1", agentInstructions: "1" },
+      environments: ["local", "cloud"],
+      contributes: {
+        previewers: [{ id: "compound", entry: "ui/index.html", delivery: "range", match: { extensions: [".vhdr"], dataset: { kind: "stem-siblings", companions: [".vhdr", ".eeg", ".vmrk"], required: [".vhdr", ".eeg"] } } }],
+        agentInstructions: [{ id: "writing", title: "Writing", entry: "prompts/writing.md", targets: ["writer"], mode: "append", priority: 10 }],
+      },
+    });
+    expect(manifest?.contributes?.previewers?.[0]?.delivery).toBe("range");
+    expect(manifest?.contributes?.agentInstructions?.[0]?.targets).toEqual(["writer"]);
+    expect(isPreviewPluginMessage({ type: "preview/read-range", rpcVersion: "1", token: "x", requestId: "r", handle: "primary", offset: 0, length: 64 })).toBe(true);
+  });
 });

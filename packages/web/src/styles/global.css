@@ -6275,6 +6275,27 @@ button {
   gap: 7px;
 }
 
+.plugin-service-settings {
+  display: grid;
+  gap: 7px;
+  margin-top: 10px;
+  border-top: 1px solid var(--color-border);
+  padding-top: 10px;
+}
+
+.plugin-service-settings input {
+  width: min(520px, 100%);
+  height: 34px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-canvas);
+  color: var(--color-text);
+  padding: 0 10px;
+}
+
+.plugin-service-settings strong,
+.plugin-service-settings small { white-space: normal; }
+
 .provider-color-dot {
   width: 9px;
   height: 9px;
@@ -6723,6 +6744,104 @@ button {
   border-color: var(--color-warning-soft);
   background: var(--color-warning-soft);
   color: var(--color-warning);
+}
+
+/* #377 — platform-managed preset: chip beside the name, note where the
+ * Edit/Delete buttons would otherwise sit. */
+.mcp-transport-chip--preset {
+  border-color: var(--color-border-strong);
+  background: var(--color-surface-soft);
+  color: var(--color-text-muted);
+}
+
+.mcp-preset-note {
+  justify-self: end;
+  color: var(--color-text-subtle);
+  font-size: 12px;
+}
+
+/* #377 — BYOK card. Spans both columns of `.settings-list-item`'s grid so it
+ * drops below the name/actions row without restructuring the list item. */
+.mcp-byok {
+  display: grid;
+  gap: 8px;
+  grid-column: 1 / -1;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-soft);
+  padding: 10px 12px;
+}
+
+.mcp-byok__head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.mcp-byok__head svg {
+  color: var(--color-text-subtle);
+}
+
+.mcp-byok__badge {
+  border: 1px solid var(--color-success-soft);
+  border-radius: 999px;
+  background: var(--color-success-soft);
+  color: var(--color-success);
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.mcp-byok__desc {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.mcp-byok__row {
+  display: grid;
+  align-items: end;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.mcp-byok__field {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+
+.mcp-byok__label {
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.mcp-byok__actions {
+  display: flex;
+  gap: 8px;
+}
+
+.mcp-byok__actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mcp-byok__msg {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.mcp-byok__msg--error {
+  color: var(--color-danger, var(--color-warning));
+}
+
+@media (max-width: 640px) {
+  .mcp-byok__row {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* ── Knowledge Base panel (Settings › Knowledge Base) ───────────── */
@@ -9906,6 +10025,7 @@ button {
 .plugin-card__state.is-enabled { background: color-mix(in srgb, #16a36a 12%, var(--color-surface)); color: #16855b; }
 .plugin-card__state.is-update { background: color-mix(in srgb, #d98b14 15%, var(--color-surface)); color: #a8640b; }
 .plugin-card__state.is-incompatible { background: color-mix(in srgb, var(--color-danger) 12%, var(--color-surface)); color: var(--color-danger); }
+.plugin-card__state.is-warning { background: color-mix(in srgb, #d98b14 15%, var(--color-surface)); color: #a8640b; }
 .plugin-card__actions { position: relative; z-index: 2; display: flex; min-height: 34px; justify-content: flex-end; gap: 8px; }
 
 .plugin-card__button {

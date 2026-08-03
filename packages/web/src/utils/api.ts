@@ -26,6 +26,8 @@ import {
   normalizeFileContent,
   normalizeFileEntry,
   normalizeMcpServer,
+  normalizeMcpByokStatus,
+  McpByokStatus,
   normalizeProviderProfile,
   normalizeSandbox,
   normalizeSandboxStats,
@@ -531,6 +533,20 @@ export const api = {
         throw new Error(await parseError(res));
       }
       return res.blob();
+    },
+
+    async readRawFileRange(sandboxId: string, path: string, offset: number, length: number): Promise<{ blob: Blob; offset: number; totalSize: number }> {
+      if (runtimeConfig.useMockBackend) {
+        const whole = await mockBackend.readRawFile(sandboxId, path);
+        return { blob: whole.slice(offset, offset + length), offset, totalSize: whole.size };
+      }
+      const params = new URLSearchParams({ path });
+      const res = await apiFetch(`${API_BASE}/sandbox/${sandboxId}/files/raw?${params}`, {
+        headers: { ...authHeaders(false), Range: `bytes=${offset}-${offset + length - 1}` },
+      });
+      if (!res.ok) throw new Error(await parseError(res));
+      const contentRange = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
+      return { blob: await res.blob(), offset: contentRange ? Number(contentRange[1]) : offset, totalSize: contentRange ? Number(contentRange[3]) : Number(res.headers.get("content-length") ?? 0) };
     },
 
     async neuroPreview(sandboxId: string, path: string): Promise<unknown> {
@@ -1053,12 +1069,50 @@ export const api = {
     },
   },
 
+  // #377: preset BYOK — hosted-only endpoints. Self-hosted builds don't implement
+  // them, so `support()` returns null and the Settings UI falls back gracefully.
+  mcpByok: {
+    async support(): Promise<McpByokStatus[] | null> {
+      if (runtimeConfig.useMockBackend) return mockBackend.listMcpByok();
+      try {
+        const res = await apiFetch(`${API_BASE}/mcp-servers/byok`, { headers: authHeaders() });
+        if (!res.ok || !(res.headers.get("content-type") || "").includes("application/json")) return null;
+        const raw = (await res.json()) as unknown;
+        if (!Array.isArray(raw)) return null;
+        return raw.map(normalizeMcpByokStatus).filter((row) => row.kind !== "");
+      } catch {
+        return null;
+      }
+    },
+
+    async save(kind: string, apiKey: string): Promise<void> {
+      if (runtimeConfig.useMockBackend) return mockBackend.saveMcpByok(kind, apiKey);
+      await handleJson<void>(
+        await apiFetch(`${API_BASE}/mcp-servers/byok/${encodeURIComponent(kind)}`, {
+          method: "PUT",
+          headers: authHeaders(),
+          body: JSON.stringify({ apiKey }),
+        }),
+      );
+    },
+
+    async clear(kind: string): Promise<void> {
+      if (runtimeConfig.useMockBackend) return mockBackend.clearMcpByok(kind);
+      await handleJson<void>(
+        await apiFetch(`${API_BASE}/mcp-servers/byok/${encodeURIComponent(kind)}`, {
+          method: "DELETE",
+          headers: authHeaders(),
+        }),
+      );
+    },
+  },
+
   plugins: {
-    async marketplace(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; categories?: string[]; permissions?: string[]; engines?: { brainpilot?: string } }; publisher: string; verified: boolean; status?: "test"; compatibility: { brainpilotVersion: string; requiredRange?: string; declared: boolean; compatible: boolean }; latestCompatibleVersion?: string; releases?: Array<{ version: string; publishedAt: string; releaseNotes: string }> }>> {
+    async marketplace(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; categories?: string[]; permissions?: string[]; engines?: { brainpilot?: string }; protocols?: Record<string, string>; environments?: string[]; dependencies?: Array<{ id: string; version: string; optional?: boolean }>; conflicts?: string[] }; publisher: string; verified: boolean; status?: "test"; compatibility: { brainpilotVersion: string; requiredRange?: string; declared: boolean; compatible: boolean; status: "compatible" | "warning" | "incompatible"; issues: Array<{ code: string; severity: "warning" | "error"; message: string }> }; latestCompatibleVersion?: string; releases?: Array<{ version: string; publishedAt: string; releaseNotes: string }>; source?: { id: string; type: "builtin" | "local" | "https" } }>> {
       if (runtimeConfig.useMockBackend) return [];
       return handleJson(await apiFetch(`${API_BASE}/plugins/marketplace`, { headers: authHeaders() }));
     },
-    async installed(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; engines?: { brainpilot?: string } }; publisher: string; verified: boolean; enabled: boolean; activeVersion: string; previousVersion?: string; updatedAt?: string; compatibility: { brainpilotVersion: string; requiredRange?: string; declared: boolean; compatible: boolean } }>> {
+    async installed(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; engines?: { brainpilot?: string }; contributes?: { knowledgeBases?: Array<{ id: string; title: string }>; literatureProviders?: Array<{ id: string; title: string }> } }; publisher: string; verified: boolean; enabled: boolean; activeVersion: string; previousVersion?: string; updatedAt?: string; compatibility: { brainpilotVersion: string; requiredRange?: string; declared: boolean; compatible: boolean; status: "compatible" | "warning" | "incompatible"; issues: Array<{ code: string; severity: "warning" | "error"; message: string }> } }>> {
       if (runtimeConfig.useMockBackend) return [];
       return handleJson(await apiFetch(`${API_BASE}/plugins/installed`, { headers: authHeaders() }));
     },
@@ -1074,6 +1128,32 @@ export const api = {
       if (runtimeConfig.useMockBackend) return false;
       const value = await handleJson<{ enabled: boolean }>(await apiFetch(`${API_BASE}/plugins/file-context-enabled`, { headers: authHeaders() }));
       return value.enabled === true;
+    },
+    async sources(): Promise<Array<{ id: string; type: "builtin" | "local" | "https"; enabled: boolean; status: "ready" | "error"; pluginCount: number; url?: string; error?: string }>> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/sources`, { headers: authHeaders() }));
+    },
+    async services(): Promise<Array<{ pluginId: string; contributionId: string; kind: "knowledge" | "literature"; baseUrl: string; enabled: boolean; status: "disconnected" | "connected" | "error"; subscription?: "unsubscribed" | "subscribed" | "connected" | "enabled"; capabilities?: Record<string, unknown>; error?: string }>> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services`, { headers: authHeaders() }));
+    },
+    async configureService(pluginId: string, contributionId: string, baseUrl: string): Promise<unknown> {
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}`, { method: "PUT", headers: authHeaders(), body: JSON.stringify({ baseUrl }) }));
+    },
+    async subscribeService(pluginId: string, contributionId: string, subscribed: boolean): Promise<unknown> {
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/subscribe`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ subscribed }) }));
+    },
+    async connectService(pluginId: string, contributionId: string): Promise<unknown> {
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/connect`, { method: "POST", headers: authHeaders() }));
+    },
+    async setServiceEnabled(pluginId: string, contributionId: string, enabled: boolean): Promise<unknown> {
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/enabled`, { method: "PUT", headers: authHeaders(), body: JSON.stringify({ enabled }) }));
+    },
+    async queryKnowledgeService(pluginId: string, contributionId: string, query: string): Promise<unknown> {
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/query`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ query }) }));
+    },
+    async searchLiteratureService(pluginId: string, contributionId: string, query: string): Promise<unknown> {
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/search`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ query }) }));
     },
     async updates(): Promise<Array<{ pluginId: string; currentVersion: string; latestVersion: string; updateAvailable: boolean; previousVersion?: string; releaseNotes?: string; publishedAt?: string }>> {
       if (runtimeConfig.useMockBackend) return [];

@@ -186,7 +186,8 @@ function compose(
  * agent status. The status extension is intentionally separate and volatile.
  */
 export function renderPrincipalGotView(graph: TraceGraphV2, maxTokens = DEFAULT_GOT_VIEW_MAX_TOKENS): GotViewRender {
-  const activeIds = new Set(graph.nodes.filter((node) => !node.revoked).map((node) => node.id));
+  const rootNodeId = graph.meta.rootNodeId;
+  const activeIds = new Set(graph.nodes.filter((node) => !node.revoked && node.id !== rootNodeId).map((node) => node.id));
   graph = {
     ...graph,
     nodes: graph.nodes.filter((node) => activeIds.has(node.id)),

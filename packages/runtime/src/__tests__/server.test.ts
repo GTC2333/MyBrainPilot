@@ -60,6 +60,20 @@ describe("HTTP server (RUNTIME_ROUTES)", () => {
     const previewBody = (await preview.json()) as { stateToken: string; files: Array<{ path: string }> };
     expect(previewBody.files.some((item) => item.path === "value.txt")).toBe(true);
 
+    // Restore requires a completely quiet session, including queued Trace work
+    // that the ordinary UI runState intentionally does not count as active.
+    const internal = manager as unknown as {
+      sessions: Map<string, { taskLedger: { enqueueTrace(from: string, content: string): Promise<void> } }>;
+    };
+    await internal.sessions.get("checkpoint-api")!.taskLedger.enqueueTrace("system", "queued trace");
+    const blocked = await a.request(`/sessions/checkpoint-api/trace/checkpoints/${checkpoint.id}/restore`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ stateToken: previewBody.stateToken }),
+    });
+    expect(blocked.status).toBe(409);
+    expect(await manager.interrupt("checkpoint-api")).toBe(true);
+
     const restored = await a.request(`/sessions/checkpoint-api/trace/checkpoints/${checkpoint.id}/restore`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -96,7 +110,8 @@ describe("HTTP server (RUNTIME_ROUTES)", () => {
     const manager = new SessionManager({ dataRoot, persist: true, agentFactory: mockAgentFactory });
     await manager.createSession({ id: "decision-api" });
     const app = createServer({ manager }).app;
-    const dependencyId = manager.getTrace("decision-api")?.dependencies?.[0]?.id;
+    const dependencyId = manager.getTrace("decision-api")?.dependencies
+      ?.find((edge) => edge.prerequisiteId === "a" && edge.dependentId === "b")?.id;
     expect(dependencyId).toBeTruthy();
     const response = await app.request(`/sessions/decision-api/trace/dependencies/${dependencyId}/decision`, {
       method: "POST",
@@ -450,6 +465,12 @@ describe("workspace file routes", () => {
     const raw = await a.request("/sessions/s1/files/raw?path=/workspace/img.bin");
     expect(raw.status).toBe(200);
     expect(new Uint8Array(await raw.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3, 4]));
+
+    const range = await a.request("/sessions/s1/files/raw?path=/workspace/img.bin", { headers: { range: "bytes=1-2" } });
+    expect(range.status).toBe(206);
+    expect(range.headers.get("content-range")).toBe("bytes 1-2/4");
+    expect(range.headers.get("accept-ranges")).toBe("bytes");
+    expect(new Uint8Array(await range.arrayBuffer())).toEqual(new Uint8Array([2, 3]));
 
     // delete
     const del = await a.request("/sessions/s1/files?path=/workspace/a.txt", { method: "DELETE" });

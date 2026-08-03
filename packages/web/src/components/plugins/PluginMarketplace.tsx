@@ -216,6 +216,7 @@ export function PluginMarketplace() {
             const pluginUpdate = updatesById.get(entry.manifest.id);
             const compatibility = installedEntry?.compatibility ?? entry.compatibility;
             const incompatible = !compatibility.compatible;
+            const compatibilityWarning = compatibility.status === "warning";
             const busy = busyPluginId === entry.manifest.id;
             return (
               <article className="plugin-card" key={entry.manifest.id}>
@@ -232,8 +233,8 @@ export function PluginMarketplace() {
                 <p className="plugin-card__description">{entry.manifest.description}</p>
                 <div className="plugin-card__meta">
                   <span>{t("marketplace.publisher", { publisher: entry.publisher, version: entry.manifest.version })}</span>
-                  {installedEntry || incompatible ? <span className={`plugin-card__state ${incompatible ? "is-incompatible" : pluginUpdate?.updateAvailable ? "is-update" : installedEntry?.enabled ? "is-enabled" : ""}`}>
-                    {installedEntry?.enabled && !pluginUpdate?.updateAvailable && !incompatible ? <CheckCircle2 size={13} /> : null}{t(incompatible ? "marketplace.incompatible" : pluginUpdate?.updateAvailable ? "marketplace.updateAvailable" : installedEntry?.enabled ? "marketplace.enabled" : "marketplace.disabled")}
+                  {installedEntry || incompatible || compatibilityWarning ? <span className={`plugin-card__state ${incompatible ? "is-incompatible" : compatibilityWarning ? "is-warning" : pluginUpdate?.updateAvailable ? "is-update" : installedEntry?.enabled ? "is-enabled" : ""}`}>
+                    {installedEntry?.enabled && !pluginUpdate?.updateAvailable && !incompatible && !compatibilityWarning ? <CheckCircle2 size={13} /> : null}{t(incompatible ? "marketplace.incompatible" : compatibilityWarning ? "marketplace.compatibilityWarning" : pluginUpdate?.updateAvailable ? "marketplace.updateAvailable" : installedEntry?.enabled ? "marketplace.enabled" : "marketplace.disabled")}
                   </span> : null}
                 </div>
                 <div className="plugin-card__actions">
@@ -277,7 +278,11 @@ export function PluginMarketplace() {
                   <div><dt>{t("marketplace.details.status")}</dt><dd>{t(selectedCompatibility?.compatible === false ? "marketplace.incompatible" : selectedInstalled ? selectedInstalled.enabled ? "marketplace.enabled" : "marketplace.disabled" : "marketplace.details.notInstalled")}</dd></div>
                   <div><dt>{t("marketplace.details.compatibility")}</dt><dd>{selectedCompatibility?.requiredRange ?? t("marketplace.compatibilityUndeclared")}</dd></div>
                   <div><dt>{t("marketplace.currentBrainPilot")}</dt><dd>{selectedCompatibility?.brainpilotVersion ?? "-"} · {t(selectedCompatibility?.compatible === false ? "marketplace.incompatible" : "marketplace.compatible")}</dd></div>
+                  <div><dt>{t("marketplace.details.source")}</dt><dd>{selectedEntry.source ? `${selectedEntry.source.type}:${selectedEntry.source.id}` : "-"}</dd></div>
                 </dl>
+                {selectedEntry.manifest.protocols ? <section><h3>{t("marketplace.details.protocols")}</h3><div className="plugin-detail__chips">{Object.entries(selectedEntry.manifest.protocols).map(([name, version]) => <span key={name}>{name} v{version}</span>)}</div></section> : null}
+                {selectedEntry.manifest.environments?.length ? <section><h3>{t("marketplace.details.environments")}</h3><div className="plugin-detail__chips">{selectedEntry.manifest.environments.map((environment) => <span key={environment}>{environment}</span>)}</div></section> : null}
+                {selectedCompatibility?.issues.length ? <section><h3>{t("marketplace.details.compatibilityIssues")}</h3><ul>{selectedCompatibility.issues.map((issue, index) => <li key={`${issue.code}-${index}`}>{issue.message}</li>)}</ul></section> : null}
                 {selectedEntry.manifest.categories?.length ? <section><h3>{t("marketplace.details.categories")}</h3><div className="plugin-detail__chips">{selectedEntry.manifest.categories.map((item) => <span key={item}>{item}</span>)}</div></section> : null}
                 {selectedEntry.manifest.permissions?.length ? <section><h3>{t("marketplace.details.permissions")}</h3><div className="plugin-detail__chips">{selectedEntry.manifest.permissions.map((item) => <span key={item}>{item}</span>)}</div></section> : null}
                 {selectedUpdate?.releaseNotes ? <section><h3>{t("marketplace.details.releaseNotes")}</h3><p>{selectedUpdate.releaseNotes}</p></section> : null}
