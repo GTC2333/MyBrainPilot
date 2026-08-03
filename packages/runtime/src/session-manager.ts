@@ -1478,6 +1478,7 @@ export class SessionManager {
         throw err;
       }
       await this.loadTrace(entry);
+      this.rebuildQueuedTraceAudits(entry);
       // Rehydrate cumulative token usage so the running total survives restarts.
       await this.loadUsage(entry);
       // Rehydrate full per-run/per-session stats (tokens+tools+skills+errors).
@@ -2705,6 +2706,17 @@ export class SessionManager {
         ));
         return;
       }
+      if (name === "auditor" && auditTarget) {
+        const pending = entry.trace.listPendingAuditTargets([auditTarget.nodeId])
+          .find((target) => this.traceAuditKey(target) === this.traceAuditKey(auditTarget));
+        if (pending?.fingerprint === auditTarget.fingerprint) {
+          // A clean model turn is not a completed audit unless the bound target
+          // received a conclusion. Keep the durable notification in place and
+          // pause this target so it cannot spin indefinitely.
+          await entry.taskLedger.pauseAgent(name);
+          return;
+        }
+      }
       // Linearize acknowledgement with pauseDelivery(): if Stop won the ledger
       // write race, retain the batch for the next explicit user turn.
       const acknowledged = await entry.taskLedger.acknowledgeIfActive(
@@ -2736,6 +2748,21 @@ export class SessionManager {
       return JSON.parse(line.slice(prefix.length)) as T;
     } catch {
       return undefined;
+    }
+  }
+
+  private rebuildQueuedTraceAudits(entry: SessionEntry): void {
+    entry.traceAuditQueued.clear();
+    const notifications = entry.taskLedger.peekBatch(
+      "auditor",
+      Number.MAX_SAFE_INTEGER,
+      Number.MAX_SAFE_INTEGER,
+    );
+    for (const notification of notifications) {
+      const target = this.coerceTraceAuditTarget(
+        this.parseInternalEnvelope(notification.content, "Trace-Audit-Target"),
+      );
+      if (target) entry.traceAuditQueued.add(this.traceAuditKey(target));
     }
   }
 

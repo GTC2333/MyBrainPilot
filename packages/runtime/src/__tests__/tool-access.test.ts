@@ -8,6 +8,7 @@ import {
   createAskUserTool,
   createDispatchTaskTool,
   createCompleteTaskTool,
+  allSystemTools,
   type ToolDeps,
 } from "../tools/system-tools.js";
 import { GraphOfTrace } from "../trace.js";
@@ -113,6 +114,21 @@ describe("tool access control (§9)", () => {
     expect(names.sort()).toEqual(TRACE_V2_TOOLS);
     expect(names).not.toContain("dispatch_task");
     expect(names).not.toContain("create_agent");
+  });
+
+  it("does not register legacy relation or episode mutation tools", () => {
+    const names = new Set(allSystemTools(deps("trace")).keys());
+    for (const name of [
+      "add_trace_relation",
+      "propose_trace_dependency",
+      "create_trace_episode",
+      "rename_trace_episode",
+      "merge_trace_episodes",
+      "split_trace_episode",
+      "assign_trace_episode",
+    ]) {
+      expect(names.has(name), name).toBe(false);
+    }
   });
 
   it("expert gets task tools + record_trace + skill_search + local KB tools", () => {
@@ -294,10 +310,20 @@ describe("tool access control (§9)", () => {
     expect(created.isError).not.toBe(true);
     const node = d.trace.getGraphV2().nodes.find((item) => item.type !== "session_start")!;
     const agentGraphResult = await tools.get("get_trace_graph")!.execute({});
-    const agentGraph = JSON.parse(agentGraphResult.content[0]!.text) as { meta: { rootNodeId?: string }; nodes: Array<{ id: string; parentIds: string[] }> };
-    expect(agentGraph.meta.rootNodeId).toBeTruthy();
-    expect(agentGraph.nodes.map((item) => item.id)).not.toContain(agentGraph.meta.rootNodeId);
-    expect(agentGraph.nodes[0]?.parentIds).not.toContain(agentGraph.meta.rootNodeId);
+    const agentGraph = JSON.parse(agentGraphResult.content[0]!.text) as {
+      revision: number;
+      nodes: Array<{ id: string; parents: Array<{ nodeId: string; conclusion: string }> }>;
+      dependencies?: unknown;
+      artifacts?: unknown;
+    };
+    expect(agentGraph.revision).toBeGreaterThan(0);
+    expect(agentGraph.nodes).toEqual([
+      expect.objectContaining({ id: node.id, parents: [] }),
+    ]);
+    expect(agentGraph).not.toHaveProperty("dependencies");
+    expect(agentGraph).not.toHaveProperty("artifacts");
+    expect(agentGraph.nodes[0]).not.toHaveProperty("records");
+    expect(agentGraph.nodes[0]).not.toHaveProperty("checkpoints");
     expect((await tools.get("update_trace_node")!.execute({ node_id: node.id, summary: "updated" })).isError).toBe(true);
     expect((await tools.get("update_trace_node")!.execute({ node_id: node.id, summary: "updated", confidence: "high", confidence_reason: "Three complete seeds." })).isError).not.toBe(true);
     expect(d.trace.getNodeV2(node.id)).toMatchObject({ confidence: "high", confidenceReason: "Three complete seeds." });

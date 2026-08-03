@@ -768,22 +768,41 @@ export function assignTraceEpisodeTool(deps: ToolDeps): SystemTool {
 export function createGetTraceGraphTool(deps: ToolDeps): SystemTool {
   return {
     name: "get_trace_graph",
-    description: "Get the current Graph of Trace as JSON.",
+    description:
+      "Get the compact active Graph of Trace for curation. Returns concise node metadata and embedded causal parents only; use get_trace_node or get_trace_neighborhood for evidence details.",
     parameters: { type: "object", properties: {} },
     execute: async () => {
-      const graph = deps.trace.getActiveGraph();
+      const graph = deps.trace.getGraphV2();
       const rootId = graph.meta.rootNodeId;
-      if (!rootId) return ok(JSON.stringify(graph));
+      const activeIds = new Set(
+        graph.nodes
+          .filter((node) => !node.revoked && node.id !== rootId)
+          .map((node) => node.id),
+      );
       return ok(JSON.stringify({
-        ...graph,
+        schemaVersion: graph.schemaVersion,
+        revision: graph.revision,
         nodes: graph.nodes
-          .filter((node) => node.id !== rootId)
+          .filter((node) => activeIds.has(node.id))
           .map((node) => ({
-            ...node,
-            parents: node.parents.filter((parent) => parent.id !== rootId),
-            parentIds: node.parentIds.filter((id) => id !== rootId),
+            id: node.id,
+            title: node.title,
+            type: node.type,
+            status: node.status,
+            ...(node.description
+              ? { description: node.description.length > 400 ? `${node.description.slice(0, 399)}…` : node.description }
+              : {}),
+            confidence: node.confidence,
+            reviewConclusion: node.reviewConclusion,
+            updatedAt: node.updatedAt,
+            parents: node.parents
+              .filter((parent) => parent.nodeId !== rootId && activeIds.has(parent.nodeId))
+              .map((parent) => ({
+                nodeId: parent.nodeId,
+                conclusion: parent.conclusion,
+                ...(parent.reason ? { reason: parent.reason } : {}),
+              })),
           })),
-        dependencies: graph.dependencies?.filter((edge) => edge.prerequisiteId !== rootId && edge.dependentId !== rootId),
       }));
     },
   };
@@ -1009,13 +1028,6 @@ export function allSystemTools(
     createRecordTraceTool(deps),
     createTraceNodeTool(deps),
     createUpdateTraceNodeTool(deps),
-    createAddTraceRelationTool(deps),
-    createProposeTraceDependencyTool(deps),
-    createTraceEpisodeTool(deps),
-    renameTraceEpisodeTool(deps),
-    mergeTraceEpisodesTool(deps),
-    splitTraceEpisodeTool(deps),
-    assignTraceEpisodeTool(deps),
     createGetTraceGraphTool(deps),
     createGetTraceNodeTool(deps),
     createGetTraceNeighborhoodTool(deps),
