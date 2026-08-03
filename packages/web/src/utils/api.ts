@@ -26,6 +26,8 @@ import {
   normalizeFileContent,
   normalizeFileEntry,
   normalizeMcpServer,
+  normalizeMcpByokStatus,
+  McpByokStatus,
   normalizeProviderProfile,
   normalizeSandbox,
   normalizeSandboxStats,
@@ -1060,6 +1062,44 @@ export const api = {
       }
       await handleJson<void>(
         await apiFetch(`${API_BASE}/mcp-servers/${name}`, {
+          method: "DELETE",
+          headers: authHeaders(),
+        }),
+      );
+    },
+  },
+
+  // #377: preset BYOK — hosted-only endpoints. Self-hosted builds don't implement
+  // them, so `support()` returns null and the Settings UI falls back gracefully.
+  mcpByok: {
+    async support(): Promise<McpByokStatus[] | null> {
+      if (runtimeConfig.useMockBackend) return mockBackend.listMcpByok();
+      try {
+        const res = await apiFetch(`${API_BASE}/mcp-servers/byok`, { headers: authHeaders() });
+        if (!res.ok || !(res.headers.get("content-type") || "").includes("application/json")) return null;
+        const raw = (await res.json()) as unknown;
+        if (!Array.isArray(raw)) return null;
+        return raw.map(normalizeMcpByokStatus).filter((row) => row.kind !== "");
+      } catch {
+        return null;
+      }
+    },
+
+    async save(kind: string, apiKey: string): Promise<void> {
+      if (runtimeConfig.useMockBackend) return mockBackend.saveMcpByok(kind, apiKey);
+      await handleJson<void>(
+        await apiFetch(`${API_BASE}/mcp-servers/byok/${encodeURIComponent(kind)}`, {
+          method: "PUT",
+          headers: authHeaders(),
+          body: JSON.stringify({ apiKey }),
+        }),
+      );
+    },
+
+    async clear(kind: string): Promise<void> {
+      if (runtimeConfig.useMockBackend) return mockBackend.clearMcpByok(kind);
+      await handleJson<void>(
+        await apiFetch(`${API_BASE}/mcp-servers/byok/${encodeURIComponent(kind)}`, {
           method: "DELETE",
           headers: authHeaders(),
         }),

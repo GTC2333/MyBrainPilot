@@ -63,11 +63,9 @@ describe("HTTP server (RUNTIME_ROUTES)", () => {
     // Restore requires a completely quiet session, including queued Trace work
     // that the ordinary UI runState intentionally does not count as active.
     const internal = manager as unknown as {
-      sessions: Map<string, { mailbox: { write(message: Record<string, unknown>): Promise<void> } }>;
+      sessions: Map<string, { taskLedger: { enqueueTrace(from: string, content: string): Promise<void> } }>;
     };
-    await internal.sessions.get("checkpoint-api")!.mailbox.write({
-      fromAgent: "system", toAgent: "trace", content: "queued trace", msgType: "trace_event",
-    });
+    await internal.sessions.get("checkpoint-api")!.taskLedger.enqueueTrace("system", "queued trace");
     const blocked = await a.request(`/sessions/checkpoint-api/trace/checkpoints/${checkpoint.id}/restore`, {
       method: "POST",
       headers: { "content-type": "application/json" },

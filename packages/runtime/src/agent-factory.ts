@@ -20,6 +20,7 @@ import { resolveGatewayModel, resolveSessionModel, type PiProviderSdk } from "./
 import { makeTraceReminderExt } from "./extensions/trace-reminder.js";
 import { makeGotViewExt } from "./extensions/got-view.js";
 import { makeAgentStatusExt } from "./extensions/agent-status.js";
+import { makeTaskContextExt } from "./extensions/task-context.js";
 import { makeRouterSkillGuardExt } from "./extensions/router-skill-guard.js";
 import { makeManagedPathGuardExt } from "./extensions/managed-path-guard.js";
 import {
@@ -123,6 +124,8 @@ export const realAgentFactory: AgentSessionFactory = async (params) => {
       role: params.role,
       name: params.agentName,
       onUnreplied: params.onUnreplied ?? (() => {}),
+      hasPendingTasks: params.hasPendingTasks,
+      claimTaskReminder: params.claimTaskReminder,
     }));
   }
   // Register before the volatile status extension. The status extension keeps
@@ -136,6 +139,9 @@ export const realAgentFactory: AgentSessionFactory = async (params) => {
   }
   if (params.renderAgentStatus) {
     extensionFactories.push(makeAgentStatusExt({ renderStatus: params.renderAgentStatus }));
+  }
+  if (params.renderTaskContext) {
+    extensionFactories.push(makeTaskContextExt({ renderTasks: params.renderTaskContext }));
   }
   // #346: rewrite logical /workspace (and /data, …) onto durable volume roots
   // BEFORE other path guards run, so subsequent handlers see post-rewrite paths.

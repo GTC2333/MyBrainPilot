@@ -64,7 +64,7 @@ describe("plugin marketplace control plane", () => {
 
     const market = await app.request("/api/plugins/marketplace");
     expect(market.status).toBe(200);
-    expect(await market.json()).toEqual(expect.arrayContaining([expect.objectContaining({ publisher: "BrainPilot", manifest: expect.objectContaining({ id: nifti.id }), compatibility: expect.objectContaining({ brainpilotVersion: "0.1.1", requiredRange: ">=0.1.1 <0.2.0", compatible: true }) })]));
+    expect(await market.json()).toEqual(expect.arrayContaining([expect.objectContaining({ publisher: "BrainPilot", manifest: expect.objectContaining({ id: nifti.id }), compatibility: expect.objectContaining({ brainpilotVersion: "0.1.2", requiredRange: ">=0.1.1 <0.2.0", compatible: true }) })]));
 
     const install = await app.request("/api/plugins/install", {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: nifti.id }),
@@ -105,12 +105,12 @@ describe("plugin marketplace control plane", () => {
     const app = createApp({ orchestrator: orchestrator(), dataDir, serveWeb: false });
 
     const installed = await (await app.request("/api/plugins/installed")).json() as Array<{ compatibility: { compatible: boolean; brainpilotVersion: string; requiredRange: string } }>;
-    expect(installed[0]?.compatibility).toEqual(expect.objectContaining({ compatible: false, declared: true, brainpilotVersion: "0.1.1", requiredRange: ">=9.0.0 <10.0.0", status: "incompatible" }));
+    expect(installed[0]?.compatibility).toEqual(expect.objectContaining({ compatible: false, declared: true, brainpilotVersion: "0.1.2", requiredRange: ">=9.0.0 <10.0.0", status: "incompatible" }));
     const enable = await app.request(`/api/plugins/${incompatible.id}/enabled`, {
       method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }),
     });
     expect(enable.status).toBe(400);
-    expect(await enable.json()).toEqual({ error: "Requires BrainPilot >=9.0.0 <10.0.0; current version is 0.1.1." });
+    expect(await enable.json()).toEqual({ error: "Requires BrainPilot >=9.0.0 <10.0.0; current version is 0.1.2." });
     const future = await (await app.request("/api/plugins/compatibility?brainpilotVersion=9.1.0&environment=local")).json() as Array<{ compatibility: { compatible: boolean } }>;
     expect(future[0]?.compatibility.compatible).toBe(true);
   });

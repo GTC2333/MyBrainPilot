@@ -6,17 +6,26 @@ import {
   systemToolsForRole,
   builtinToolNamesForRole,
   createAskUserTool,
+  createDispatchTaskTool,
+  createCompleteTaskTool,
   type ToolDeps,
 } from "../tools/system-tools.js";
-import { Mailbox } from "../mailbox.js";
 import { GraphOfTrace } from "../trace.js";
 
 function deps(name: string): ToolDeps {
   return {
     sessionId: "s",
     fromAgent: name,
-    mailbox: new Mailbox("s"),
     trace: new GraphOfTrace("s"),
+    dispatchTask: async (to, content) => ({
+      id: "task_000001", seq: 1, created_by: name, assigned_to: to, content,
+      status: "pending", created_at: 1,
+    }),
+    completeTask: async (taskId, reply) => ({
+      id: taskId, seq: 1, created_by: "principal", assigned_to: name, content: "work",
+      status: "completed", reply, created_at: 1, completed_at: 2,
+    }),
+    dispatchTrace: async () => {},
     ensureAgent: async () => {},
     destroyAgent: async () => {},
     wakeAgent: () => {},
@@ -38,6 +47,25 @@ const TRACE_V2_TOOLS = [
 ].sort();
 
 describe("tool access control (§9)", () => {
+  it("dispatch_task and complete_task expose stable task-oriented contracts", async () => {
+    const d = deps("engineer");
+    const dispatched: Array<[string, string]> = [];
+    d.dispatchTask = async (to, content) => {
+      dispatched.push([to, content]);
+      return { id: "task_000007", seq: 7, created_by: "engineer", assigned_to: to, content, status: "pending", created_at: 1 };
+    };
+    const dispatch = createDispatchTaskTool(d);
+    expect((dispatch.parameters.required as string[])).toEqual(["content", "to"]);
+    expect((await dispatch.execute({ to: "writer", content: "polish docs/report.md" })).isError).toBeUndefined();
+    expect(dispatched).toEqual([["writer", "polish docs/report.md"]]);
+    await expect(dispatch.execute({ to: "engineer", content: "self" })).resolves.toMatchObject({ isError: true });
+    await expect(dispatch.execute({ to: "trace", content: "wrong" })).resolves.toMatchObject({ isError: true });
+
+    const complete = createCompleteTaskTool(d);
+    expect((complete.parameters.required as string[])).toEqual(["task_id", "reply"]);
+    expect((await complete.execute({ task_id: "task_000001", reply: "done" })).isError).toBeUndefined();
+  });
+
   it("ask_user validates choices and defaults free text to enabled", async () => {
     const seen: Array<Record<string, unknown>> = [];
     const d = deps("principal");
@@ -66,7 +94,7 @@ describe("tool access control (§9)", () => {
   it("principal gets comms + record_trace, not graph mutation tools", () => {
     const names = systemToolNamesForRole("principal", "principal");
     expect(names).toEqual(expect.arrayContaining([
-      "send_message", "create_agent", "destroy_agent", "record_trace",
+      "dispatch_task", "complete_task", "create_agent", "destroy_agent", "record_trace",
       "get_trace_node", "get_trace_neighborhood",
     ]));
     expect(names).not.toContain("search_trace");
@@ -83,16 +111,17 @@ describe("tool access control (§9)", () => {
   it("trace agent gets ONLY graph tools", () => {
     const names = systemToolNamesForRole("trace", "trace");
     expect(names.sort()).toEqual(TRACE_V2_TOOLS);
-    expect(names).not.toContain("send_message");
+    expect(names).not.toContain("dispatch_task");
     expect(names).not.toContain("create_agent");
   });
 
-  it("expert gets send_message + record_trace + skill_search + local KB tools", () => {
+  it("expert gets task tools + record_trace + skill_search + local KB tools", () => {
     const names = systemToolNamesForRole("expert", "librarian");
     expect(names.sort()).toEqual(
       [
         "record_trace",
-        "send_message",
+        "dispatch_task",
+        "complete_task",
         "spawn_subagent",
         "wait_subagent",
         "get_subagent",
@@ -171,16 +200,16 @@ describe("tool access control (§9)", () => {
     expect(w).not.toContain("bash");
   });
 
-  it("librarian stays read-only (no write/bash)", () => {
+  it("librarian is read-only and cannot run a shell", () => {
     const lib = builtinToolNamesForRole("expert", "librarian");
     expect(lib).toContain("read");
     expect(lib).not.toContain("write");
     expect(lib).not.toContain("bash");
   });
 
-  it("unknown experts fall back to the lean role default", () => {
+  it("unknown experts can save handoffs with the lean role default", () => {
     expect(builtinToolNamesForRole("expert", "statistician").sort()).toEqual(
-      ["find", "grep", "read"].sort(),
+      ["find", "grep", "read", "write"].sort(),
     );
   });
 
@@ -188,7 +217,7 @@ describe("tool access control (§9)", () => {
     const names = systemToolNamesForRole("expert", "auditor");
     expect(names.sort()).toEqual(
       [
-        "send_message",
+        "complete_task",
         "list_pending_trace_reviews",
         "get_trace_node",
         "get_trace_neighborhood",
@@ -250,9 +279,7 @@ describe("tool access control (§9)", () => {
     await tools.get("submit_audit_report")!.execute({ risk: "low", summary: "Evidence is consistent.", report: "# Audit\nEvidence is consistent." });
     expect(d.trace.getAuditReports()).toContainEqual(expect.objectContaining({ kind: "trace", target: { nodeId: node.id } }));
 
-    const blocked = await tools.get("send_message")!.execute({ to: "principal", content: "automatic report" });
-    expect(blocked.isError).toBe(true);
-    expect(d.mailbox.count("principal")).toBe(0);
+    expect(tools.has("dispatch_task")).toBe(false);
   });
 
   it("requires confidence and a reason on every Trace create/update", async () => {
@@ -302,7 +329,7 @@ describe("tool toggles", () => {
     expect(principal).toContain("search_papers_local");
     // Always-on tools stay wired (regression: filter must not affect them).
     expect(principal).toEqual(expect.arrayContaining([
-      "send_message", "ask_user", "create_agent", "record_trace",
+      "dispatch_task", "complete_task", "ask_user", "create_agent", "record_trace",
     ]));
   });
 
@@ -323,13 +350,13 @@ describe("tool toggles", () => {
     const names = systemToolsForRole("principal", "principal", deps("principal"), off).map((t) => t.name).sort();
     expect(names).toEqual([
       "ask_user",
+      "complete_task",
       "create_agent",
       "destroy_agent",
-      "get_audit_report",
+      "dispatch_task",
       "get_trace_neighborhood",
       "get_trace_node",
       "record_trace",
-      "send_message",
     ].sort());
   });
 
