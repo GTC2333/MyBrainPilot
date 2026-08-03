@@ -85,7 +85,7 @@ async function waitFor(pred: () => boolean, timeoutMs = 2000): Promise<void> {
 }
 
 describe("Graph of Trace structural plumbing", () => {
-  it("keeps consecutive records as separate roots unless Trace declares branch lineage", async () => {
+  it("keeps consecutive records as sibling branches under the session root unless Trace declares lineage", async () => {
     // Chronology is not lineage. This prevents an unrelated later record from
     // being removed merely because an earlier branch is causally rolled back.
     let principalTurn = 0;
@@ -102,7 +102,7 @@ describe("Graph of Trace structural plumbing", () => {
       },
       trace: {
         onPrompt: (text) => {
-          // No parent_id means an intentional root/new branch.
+          // No parent candidate means a sibling branch under Session Start.
           if (!text.includes("[Trace Event]")) return undefined;
           traceTurn += 1;
           return {
@@ -116,17 +116,18 @@ describe("Graph of Trace structural plumbing", () => {
     const s = await m.createSession();
 
     await m.sendMessage(s.id, "first");
-    await waitFor(() => m.getTrace(s.id)!.nodes.length >= 1);
+    await waitFor(() => m.getTrace(s.id)!.nodes.some((node) => node.title === "decision 1"));
     await m.sendMessage(s.id, "second");
-    await waitFor(() => m.getTrace(s.id)!.nodes.length >= 2);
+    await waitFor(() => m.getTrace(s.id)!.nodes.some((node) => node.title === "decision 2"));
 
-    const nodes = m.getTrace(s.id)!.nodes;
+    const trace = m.getTrace(s.id)!;
+    const nodes = trace.nodes;
     const first = nodes.find((n) => n.title === "decision 1")!;
     const second = nodes.find((n) => n.title === "decision 2")!;
     expect(first).toBeDefined();
     expect(second).toBeDefined();
-    expect(first.parentIds).toEqual([]);
-    expect(second.parentIds).toEqual([]);
+    expect(first.parentIds).toEqual([trace.meta.rootNodeId]);
+    expect(second.parentIds).toEqual([trace.meta.rootNodeId]);
     expect(first.records).toEqual([
       expect.objectContaining({ sourceAgent: "principal", description: "decision 1" }),
     ]);

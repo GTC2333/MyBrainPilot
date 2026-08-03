@@ -265,7 +265,12 @@ describe("tool access control (§9)", () => {
     expect((await tools.get("create_trace_node")!.execute({ title: "Missing confidence" })).isError).toBe(true);
     const created = await tools.get("create_trace_node")!.execute({ title: "Ablation", confidence: "medium", confidence_reason: "One complete seed." });
     expect(created.isError).not.toBe(true);
-    const node = d.trace.getGraphV2().nodes[0]!;
+    const node = d.trace.getGraphV2().nodes.find((item) => item.type !== "session_start")!;
+    const agentGraphResult = await tools.get("get_trace_graph")!.execute({});
+    const agentGraph = JSON.parse(agentGraphResult.content[0]!.text) as { meta: { rootNodeId?: string }; nodes: Array<{ id: string; parentIds: string[] }> };
+    expect(agentGraph.meta.rootNodeId).toBeTruthy();
+    expect(agentGraph.nodes.map((item) => item.id)).not.toContain(agentGraph.meta.rootNodeId);
+    expect(agentGraph.nodes[0]?.parentIds).not.toContain(agentGraph.meta.rootNodeId);
     expect((await tools.get("update_trace_node")!.execute({ node_id: node.id, summary: "updated" })).isError).toBe(true);
     expect((await tools.get("update_trace_node")!.execute({ node_id: node.id, summary: "updated", confidence: "high", confidence_reason: "Three complete seeds." })).isError).not.toBe(true);
     expect(d.trace.getNodeV2(node.id)).toMatchObject({ confidence: "high", confidenceReason: "Three complete seeds." });

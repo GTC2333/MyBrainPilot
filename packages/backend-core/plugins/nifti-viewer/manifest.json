@@ -7,6 +7,8 @@
   "categories": ["visualization"],
   "kind": "previewer",
   "engines": { "brainpilot": ">=0.1.1 <0.2.0" },
+  "protocols": { "preview": "1" },
+  "environments": ["local", "cloud", "browser"],
   "permissions": ["read:workspace", "read:data", "compute:worker"],
   "contributes": {
     "previewers": [
@@ -19,7 +21,14 @@
       },
       {
         "id": "eeg",
-        "match": { "extensions": [".edf", ".vhdr", ".eeg", ".vmrk"] },
+        "match": {
+          "extensions": [".edf", ".vhdr", ".eeg", ".vmrk"],
+          "dataset": {
+            "kind": "stem-siblings",
+            "companions": [".vhdr", ".eeg", ".vmrk"],
+            "required": [".vhdr", ".eeg"]
+          }
+        },
         "priority": 100,
         "mode": "readonly",
         "entry": "ui/index.html"
@@ -29,6 +38,7 @@
         "match": { "extensions": [".fif", ".nwb", ".snirf"] },
         "priority": 200,
         "mode": "readonly",
+        "delivery": "derived",
         "entry": "ui/worker.html"
       },
       {

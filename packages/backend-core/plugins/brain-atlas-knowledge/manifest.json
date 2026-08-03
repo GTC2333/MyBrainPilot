@@ -7,5 +7,7 @@
   "categories": ["knowledge"],
   "kind": "knowledge-base",
   "engines": { "brainpilot": ">=0.1.1 <0.2.0" },
+  "protocols": { "knowledgeService": "1" },
+  "environments": ["local", "cloud"],
   "contributes": { "knowledgeBases": [{ "id": "atlas-basics", "title": "Brain Atlas Basics", "entry": "ui/index.html", "format": "html" }] }
 }

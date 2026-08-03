@@ -479,6 +479,7 @@ export function createTraceNodeTool(deps: ToolDeps): SystemTool {
     description:
       "Create one new active Graph of Trace node only when the current host-bound record represents a distinct, durable scientific unit that is not already in the active graph. " +
       "Do not create nodes for coordination, delegation, progress, presentation, reformatting, or repetition. The Host attaches the current source record and checkpoint automatically. " +
+      "The Host also attaches the session root whenever no more specific causal parent has been confirmed; never submit the session root as a parent candidate. " +
       "One Trace Event may call this tool more than once only when it explicitly contains multiple independently meaningful scientific units with enough content to describe each accurately.",
     parameters: {
       type: "object",
@@ -755,7 +756,22 @@ export function createGetTraceGraphTool(deps: ToolDeps): SystemTool {
     name: "get_trace_graph",
     description: "Get the current Graph of Trace as JSON.",
     parameters: { type: "object", properties: {} },
-    execute: async () => ok(JSON.stringify(deps.trace.getActiveGraph())),
+    execute: async () => {
+      const graph = deps.trace.getActiveGraph();
+      const rootId = graph.meta.rootNodeId;
+      if (!rootId) return ok(JSON.stringify(graph));
+      return ok(JSON.stringify({
+        ...graph,
+        nodes: graph.nodes
+          .filter((node) => node.id !== rootId)
+          .map((node) => ({
+            ...node,
+            parents: node.parents.filter((parent) => parent.id !== rootId),
+            parentIds: node.parentIds.filter((id) => id !== rootId),
+          })),
+        dependencies: graph.dependencies?.filter((edge) => edge.prerequisiteId !== rootId && edge.dependentId !== rootId),
+      }));
+    },
   };
 }
 

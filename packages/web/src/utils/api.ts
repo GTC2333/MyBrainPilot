@@ -533,6 +533,20 @@ export const api = {
       return res.blob();
     },
 
+    async readRawFileRange(sandboxId: string, path: string, offset: number, length: number): Promise<{ blob: Blob; offset: number; totalSize: number }> {
+      if (runtimeConfig.useMockBackend) {
+        const whole = await mockBackend.readRawFile(sandboxId, path);
+        return { blob: whole.slice(offset, offset + length), offset, totalSize: whole.size };
+      }
+      const params = new URLSearchParams({ path });
+      const res = await apiFetch(`${API_BASE}/sandbox/${sandboxId}/files/raw?${params}`, {
+        headers: { ...authHeaders(false), Range: `bytes=${offset}-${offset + length - 1}` },
+      });
+      if (!res.ok) throw new Error(await parseError(res));
+      const contentRange = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
+      return { blob: await res.blob(), offset: contentRange ? Number(contentRange[1]) : offset, totalSize: contentRange ? Number(contentRange[3]) : Number(res.headers.get("content-length") ?? 0) };
+    },
+
     async neuroPreview(sandboxId: string, path: string): Promise<unknown> {
       const params = new URLSearchParams({ path });
       return handleJson(await apiFetch(`${API_BASE}/sandbox/${sandboxId}/files/neuro-preview?${params}`, { headers: authHeaders() }));
@@ -1054,11 +1068,11 @@ export const api = {
   },
 
   plugins: {
-    async marketplace(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; categories?: string[]; permissions?: string[]; engines?: { brainpilot?: string } }; publisher: string; verified: boolean; status?: "test"; compatibility: { brainpilotVersion: string; requiredRange?: string; declared: boolean; compatible: boolean }; latestCompatibleVersion?: string; releases?: Array<{ version: string; publishedAt: string; releaseNotes: string }> }>> {
+    async marketplace(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; categories?: string[]; permissions?: string[]; engines?: { brainpilot?: string }; protocols?: Record<string, string>; environments?: string[]; dependencies?: Array<{ id: string; version: string; optional?: boolean }>; conflicts?: string[] }; publisher: string; verified: boolean; status?: "test"; compatibility: { brainpilotVersion: string; requiredRange?: string; declared: boolean; compatible: boolean; status: "compatible" | "warning" | "incompatible"; issues: Array<{ code: string; severity: "warning" | "error"; message: string }> }; latestCompatibleVersion?: string; releases?: Array<{ version: string; publishedAt: string; releaseNotes: string }>; source?: { id: string; type: "builtin" | "local" | "https" } }>> {
       if (runtimeConfig.useMockBackend) return [];
       return handleJson(await apiFetch(`${API_BASE}/plugins/marketplace`, { headers: authHeaders() }));
     },
-    async installed(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; engines?: { brainpilot?: string } }; publisher: string; verified: boolean; enabled: boolean; activeVersion: string; previousVersion?: string; updatedAt?: string; compatibility: { brainpilotVersion: string; requiredRange?: string; declared: boolean; compatible: boolean } }>> {
+    async installed(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; engines?: { brainpilot?: string }; contributes?: { knowledgeBases?: Array<{ id: string; title: string }>; literatureProviders?: Array<{ id: string; title: string }> } }; publisher: string; verified: boolean; enabled: boolean; activeVersion: string; previousVersion?: string; updatedAt?: string; compatibility: { brainpilotVersion: string; requiredRange?: string; declared: boolean; compatible: boolean; status: "compatible" | "warning" | "incompatible"; issues: Array<{ code: string; severity: "warning" | "error"; message: string }> } }>> {
       if (runtimeConfig.useMockBackend) return [];
       return handleJson(await apiFetch(`${API_BASE}/plugins/installed`, { headers: authHeaders() }));
     },
@@ -1074,6 +1088,32 @@ export const api = {
       if (runtimeConfig.useMockBackend) return false;
       const value = await handleJson<{ enabled: boolean }>(await apiFetch(`${API_BASE}/plugins/file-context-enabled`, { headers: authHeaders() }));
       return value.enabled === true;
+    },
+    async sources(): Promise<Array<{ id: string; type: "builtin" | "local" | "https"; enabled: boolean; status: "ready" | "error"; pluginCount: number; url?: string; error?: string }>> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/sources`, { headers: authHeaders() }));
+    },
+    async services(): Promise<Array<{ pluginId: string; contributionId: string; kind: "knowledge" | "literature"; baseUrl: string; enabled: boolean; status: "disconnected" | "connected" | "error"; subscription?: "unsubscribed" | "subscribed" | "connected" | "enabled"; capabilities?: Record<string, unknown>; error?: string }>> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services`, { headers: authHeaders() }));
+    },
+    async configureService(pluginId: string, contributionId: string, baseUrl: string): Promise<unknown> {
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}`, { method: "PUT", headers: authHeaders(), body: JSON.stringify({ baseUrl }) }));
+    },
+    async subscribeService(pluginId: string, contributionId: string, subscribed: boolean): Promise<unknown> {
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/subscribe`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ subscribed }) }));
+    },
+    async connectService(pluginId: string, contributionId: string): Promise<unknown> {
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/connect`, { method: "POST", headers: authHeaders() }));
+    },
+    async setServiceEnabled(pluginId: string, contributionId: string, enabled: boolean): Promise<unknown> {
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/enabled`, { method: "PUT", headers: authHeaders(), body: JSON.stringify({ enabled }) }));
+    },
+    async queryKnowledgeService(pluginId: string, contributionId: string, query: string): Promise<unknown> {
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/query`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ query }) }));
+    },
+    async searchLiteratureService(pluginId: string, contributionId: string, query: string): Promise<unknown> {
+      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/search`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ query }) }));
     },
     async updates(): Promise<Array<{ pluginId: string; currentVersion: string; latestVersion: string; updateAvailable: boolean; previousVersion?: string; releaseNotes?: string; publishedAt?: string }>> {
       if (runtimeConfig.useMockBackend) return [];

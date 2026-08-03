@@ -213,7 +213,7 @@ describe("Trace Agent — record_trace dispatches to a spawned trace agent", () 
     const s = await m.createSession();
 
     await m.sendMessage(s.id, "go");
-    await waitFor(() => m.getTrace(s.id)!.nodes.length >= 1);
+    await waitFor(() => m.getTrace(s.id)!.nodes.some((node) => node.title === "a decision"));
     // After the trace agent has produced a node, give the manager a tick to
     // emit the post-run session_state and then assert.
     await new Promise((r) => setTimeout(r, 20));
@@ -244,7 +244,7 @@ describe("Trace Agent — record_trace dispatches to a spawned trace agent", () 
     const s = await m.createSession();
 
     await m.sendMessage(s.id, "go");
-    await waitFor(() => m.getTrace(s.id)?.nodes[0]?.reviewConclusion === "approved");
+    await waitFor(() => m.getTrace(s.id)?.nodes.some((node) => node.title === "Conclusion" && node.reviewConclusion === "approved") ?? false);
     expect(m.listAgents(s.id).map((agent) => agent.name)).toContain("auditor");
   });
 });

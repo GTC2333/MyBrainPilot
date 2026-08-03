@@ -175,6 +175,26 @@ describe("SessionManager (mock mode)", () => {
     expect(seen[0]).toContain("## Response language");
     await rm(root, { recursive: true, force: true });
   });
+
+  it("appends enabled marketplace instructions for the targeted agent", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bp-agent-instructions-"));
+    const instructionDir = join(root, "bp_template", "agent-instructions", "org.example.academic", "writing");
+    await mkdir(instructionDir, { recursive: true });
+    await writeFile(join(instructionDir, "metadata.json"), JSON.stringify({ pluginId: "org.example.academic", contributionId: "writing", title: "Academic writing", targets: ["principal"], mode: "append", priority: 10 }));
+    await writeFile(join(instructionDir, "instructions.md"), "Always report the evidence level.");
+    const seen: string[] = [];
+    const spyFactory: typeof mockAgentFactory = async (params) => {
+      if (params.agentName === "principal") seen.push(params.systemPrompt);
+      return mockAgentFactory(params);
+    };
+    const sm = new SessionManager({ dataRoot: root, persist: false, agentFactory: spyFactory });
+    const session = await sm.createSession();
+    await sm.sendMessage(session.id, "hi");
+    await waitFor(() => seen.length > 0);
+    expect(seen[0]).toContain("# Enabled plugin instructions");
+    expect(seen[0]).toContain("Always report the evidence level.");
+    await rm(root, { recursive: true, force: true });
+  });
 });
 
 async function waitFor(pred: () => boolean, timeoutMs = 2000): Promise<void> {

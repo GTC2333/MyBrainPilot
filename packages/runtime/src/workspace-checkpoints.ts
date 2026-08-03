@@ -27,6 +27,8 @@ import type {
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES = 200 * 1024 * 1024;
 const MAX_DIFF_BYTES = 1024 * 1024;
+const DEFAULT_GIT_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_REPOSITORY_BYTES = 2 * 1024 * 1024 * 1024;
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const HARD_EXCLUDED_ROOTS = new Set([".attachments", ".truncated"]);
 
@@ -34,14 +36,13 @@ type Skipped = TraceCheckpointSkippedFile;
 
 interface CheckpointRecord {
   ref: TraceCheckpointRef;
-  files: string[];
   skipped: Skipped[];
   treeId?: string;
   kind: "trace" | "recovery";
 }
 
 interface CheckpointIndex {
-  version: 1;
+  version: 2;
   headCheckpointId?: string;
   checkpoints: Record<string, CheckpointRecord>;
 }
@@ -75,6 +76,11 @@ interface RunResult {
   truncated?: boolean;
 }
 
+export interface WorkspaceCheckpointOptions {
+  gitTimeoutMs?: number;
+  maxRepositoryBytes?: number;
+}
+
 function safeRelativePath(value: string): string | null {
   if (value.includes("\0")) return null;
   const normalized = posix.normalize(value.replaceAll("\\", "/"));
@@ -101,7 +107,14 @@ export class WorkspaceCheckpointStore {
     private readonly sessionId: string,
     private readonly workspaceDir: string,
     private readonly stateDir: string,
-  ) {}
+    options: WorkspaceCheckpointOptions = {},
+  ) {
+    this.gitTimeoutMs = Math.max(1, Math.trunc(options.gitTimeoutMs ?? DEFAULT_GIT_TIMEOUT_MS));
+    this.maxRepositoryBytes = Math.max(1, Math.trunc(options.maxRepositoryBytes ?? DEFAULT_MAX_REPOSITORY_BYTES));
+  }
+
+  private readonly gitTimeoutMs: number;
+  private readonly maxRepositoryBytes: number;
 
   private get gitDir(): string {
     return join(this.stateDir, "workspace-checkpoints.git");
@@ -141,6 +154,10 @@ export class WorkspaceCheckpointStore {
       const stderr: Buffer[] = [];
       let stdoutBytes = 0;
       let truncated = false;
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`git ${args[0] ?? "command"} timed out after ${this.gitTimeoutMs} ms`));
+      }, this.gitTimeoutMs);
       child.stdout.on("data", (chunk: Buffer) => {
         const remaining = maxStdoutBytes === undefined ? chunk.byteLength : Math.max(0, maxStdoutBytes - stdoutBytes);
         if (remaining > 0) {
@@ -151,8 +168,12 @@ export class WorkspaceCheckpointStore {
         if (maxStdoutBytes !== undefined && chunk.byteLength > remaining) truncated = true;
       });
       child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-      child.on("error", reject);
+      child.on("error", (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
       child.on("close", (code) => {
+        clearTimeout(timer);
         const result = { stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), truncated };
         if (code === 0) resolvePromise(result);
         else reject(new Error(`git ${args[0] ?? "command"} failed (${code}): ${result.stderr.toString("utf8").trim()}`));
@@ -171,11 +192,20 @@ export class WorkspaceCheckpointStore {
       await new Promise<void>((resolvePromise, reject) => {
         const child = spawn("git", ["init", "--bare", this.gitDir], { stdio: ["ignore", "pipe", "pipe"] });
         const stderr: Buffer[] = [];
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          reject(new Error(`git init timed out after ${this.gitTimeoutMs} ms`));
+        }, this.gitTimeoutMs);
         child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-        child.on("error", reject);
-        child.on("close", (code) => code === 0
-          ? resolvePromise()
-          : reject(new Error(`git init failed (${code}): ${Buffer.concat(stderr).toString("utf8")}`)));
+        child.on("error", (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          if (code === 0) resolvePromise();
+          else reject(new Error(`git init failed (${code}): ${Buffer.concat(stderr).toString("utf8")}`));
+        });
       });
     }
   }
@@ -183,12 +213,30 @@ export class WorkspaceCheckpointStore {
   private async index(): Promise<CheckpointIndex> {
     if (this.loaded) return this.loaded;
     try {
-      const parsed = JSON.parse(await readFile(this.indexPath, "utf8")) as CheckpointIndex;
-      if (parsed.version === 1 && parsed.checkpoints) this.loaded = parsed;
+      const parsed = JSON.parse(await readFile(this.indexPath, "utf8")) as {
+        version?: number;
+        headCheckpointId?: string;
+        checkpoints?: Record<string, CheckpointRecord & { files?: string[] }>;
+      };
+      if ((parsed.version === 1 || parsed.version === 2) && parsed.checkpoints) {
+        // V1 duplicated the complete file list in every record. Tree contents
+        // are already authoritative in Git, so migrate that redundant field
+        // away in memory and on the next ordinary index write.
+        const checkpoints: Record<string, CheckpointRecord> = {};
+        for (const [id, record] of Object.entries(parsed.checkpoints)) {
+          checkpoints[id] = {
+            ref: record.ref,
+            skipped: record.skipped ?? [],
+            ...(record.treeId ? { treeId: record.treeId } : {}),
+            kind: record.kind === "recovery" ? "recovery" : "trace",
+          };
+        }
+        this.loaded = { version: 2, headCheckpointId: parsed.headCheckpointId, checkpoints };
+      }
     } catch {
       // First use or a corrupt optional index. Start clean; trace recording must continue.
     }
-    this.loaded ??= { version: 1, checkpoints: {} };
+    this.loaded ??= { version: 2, checkpoints: {} };
     return this.loaded;
   }
 
@@ -197,6 +245,18 @@ export class WorkspaceCheckpointStore {
     const temp = `${this.indexPath}.${randomUUID()}.tmp`;
     await writeFile(temp, JSON.stringify(index, null, 2), "utf8");
     await rename(temp, this.indexPath);
+  }
+
+  private async repositoryBytes(): Promise<number> {
+    await this.ensureRepo();
+    const output = (await this.runGit(["count-objects", "-v"])).stdout.toString("utf8");
+    const values = new Map(output.split("\n").flatMap((line) => {
+      const separator = line.indexOf(":");
+      if (separator < 0) return [];
+      const value = Number(line.slice(separator + 1).trim());
+      return Number.isFinite(value) ? [[line.slice(0, separator), value] as const] : [];
+    }));
+    return ((values.get("size") ?? 0) + (values.get("size-pack") ?? 0) + (values.get("size-garbage") ?? 0)) * 1024;
   }
 
   private hardExcluded(path: string): boolean {
@@ -261,7 +321,7 @@ export class WorkspaceCheckpointStore {
     return { candidates, skipped };
   }
 
-  private async buildTree(): Promise<TreeSnapshot> {
+  private async buildTree(repositoryBudgetBytes?: number): Promise<TreeSnapshot> {
     await this.ensureRepo();
     const { candidates, skipped } = await this.workspaceFiles();
     const selected: string[] = [];
@@ -275,6 +335,9 @@ export class WorkspaceCheckpointStore {
         selected.push(item.path);
         total += item.size;
       }
+    }
+    if (repositoryBudgetBytes !== undefined && total > repositoryBudgetBytes) {
+      throw new Error(`checkpoint repository quota exceeded: snapshot needs up to ${total} bytes with ${repositoryBudgetBytes} bytes remaining`);
     }
 
     const temp = await mkdtemp(join(tmpdir(), `bp-checkpoint-${this.sessionId}-`));
@@ -393,7 +456,11 @@ export class WorkspaceCheckpointStore {
     const index = await this.index();
     const base = index.headCheckpointId ? index.checkpoints[index.headCheckpointId] : undefined;
     try {
-      const tree = await this.buildTree();
+      const repositoryBytes = await this.repositoryBytes();
+      if (repositoryBytes >= this.maxRepositoryBytes) {
+        throw new Error(`checkpoint repository quota exceeded: ${repositoryBytes} bytes >= ${this.maxRepositoryBytes} bytes`);
+      }
+      const tree = await this.buildTree(this.maxRepositoryBytes - repositoryBytes);
       const args = ["commit-tree", tree.treeId];
       if (base?.ref.commitId) args.push("-p", this.gitObject(base.ref.commitId));
       const commitId = (await this.runGit(args, `BrainPilot ${kind} checkpoint ${id}\n`, {
@@ -415,7 +482,7 @@ export class WorkspaceCheckpointStore {
         stats: this.stats(changes),
         skippedCount: tree.skipped.length,
       };
-      index.checkpoints[id] = { ref, files: tree.files, skipped: tree.skipped, treeId: tree.treeId, kind };
+      index.checkpoints[id] = { ref, skipped: tree.skipped, treeId: tree.treeId, kind };
       index.headCheckpointId = id;
       await this.saveIndex(index);
       return ref;
@@ -429,7 +496,7 @@ export class WorkspaceCheckpointStore {
         skippedCount: 0,
         error: errorText(error),
       };
-      index.checkpoints[id] = { ref, files: [], skipped: [], kind };
+      index.checkpoints[id] = { ref, skipped: [], kind };
       await this.saveIndex(index).catch(() => undefined);
       return ref;
     }
@@ -657,7 +724,7 @@ export class WorkspaceCheckpointStore {
 
   private async applyRecord(record: CheckpointRecord, current: TreeSnapshot): Promise<void> {
     if (!record.treeId) throw new Error("checkpoint has no Git tree");
-    await this.applyTree({ treeId: record.treeId, files: record.files, skipped: record.skipped }, current);
+    await this.applyTree({ treeId: record.treeId, files: await this.treeFiles(record.treeId), skipped: record.skipped }, current);
   }
 
   restore(id: string, expectedStateToken: string): Promise<{ restoredCheckpointId: string; recoveryCheckpointId: string }> {

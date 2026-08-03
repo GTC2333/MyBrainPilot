@@ -53,11 +53,14 @@ export {
   PLUGIN_API_VERSION,
   parsePluginManifest,
   listMarketplace,
+  listMarketplaceSourceStatuses,
+  loadMarketplaceSources,
   listInstalledPlugins,
   isFileContextBridgeEnabled,
   listEnabledPreviewers,
   listEnabledPluginApps,
   listPluginUpdates,
+  preflightPluginCompatibility,
   readEnabledPluginUi,
   readEnabledPluginAsset,
   installPlugin,
@@ -72,6 +75,7 @@ export type {
   PluginManifest,
   PluginPreviewerContribution,
   MarketplaceEntry,
+  MarketplaceSourceStatus,
   MarketplaceRelease,
   InstalledPlugin,
   PluginUpdateStatus,
@@ -79,6 +83,18 @@ export type {
   EnabledPreviewer,
   EnabledPluginApp,
 } from "./plugins.js";
+
+export {
+  listPluginServiceConnections,
+  configurePluginService,
+  setLiteratureSubscription,
+  connectPluginService,
+  setPluginServiceEnabled,
+  queryKnowledgeService,
+  removePluginServiceConnections,
+  searchLiteratureService,
+} from "./plugin-services.js";
+export type { PluginServiceConnection, PluginServiceKind, PluginServiceStatus } from "./plugin-services.js";
 
 export {
   resolveProvider,

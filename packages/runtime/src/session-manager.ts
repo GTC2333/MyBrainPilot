@@ -9,7 +9,7 @@
  * Persistence (§5): config/history/state live under `<dataRoot>/.bp/{sid}/`,
  * work files under `<dataRoot>/workspaces/{sid}/`.
  */
-import { mkdir, readFile, writeFile, readdir, rm, stat, rename } from "node:fs/promises";
+import { mkdir, open, readFile, writeFile, readdir, rm, stat, rename } from "node:fs/promises";
 import { createWriteStream } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
@@ -763,6 +763,40 @@ export class SessionManager {
     return join(this.dataRoot, "bp_template", "agents", name, "prompt.md");
   }
 
+  /** Enabled marketplace instruction projections, written atomically by the host. */
+  private async loadAgentInstructionFragments(name: string, role: AgentRole): Promise<string[]> {
+    const root = join(this.dataRoot, "bp_template", "agent-instructions");
+    const matches: Array<{ priority: number; pluginId: string; contributionId: string; title: string; body: string }> = [];
+    let plugins: string[];
+    try { plugins = (await readdir(root)).sort(); } catch { return []; }
+    for (const pluginDir of plugins) {
+      let contributions: string[];
+      try { contributions = (await readdir(join(root, pluginDir))).sort(); } catch { continue; }
+      for (const contributionDir of contributions) {
+        const dir = join(root, pluginDir, contributionDir);
+        try {
+          const metadata = JSON.parse(await readFile(join(dir, "metadata.json"), "utf8")) as Record<string, unknown>;
+          const targets = Array.isArray(metadata.targets) ? metadata.targets.filter((target): target is string => typeof target === "string") : [];
+          if (!targets.includes("*") && !targets.includes(name) && !targets.includes(`role:${role}`)) continue;
+          const body = (await readFile(join(dir, "instructions.md"), "utf8")).trim();
+          if (!body) continue;
+          matches.push({
+            priority: typeof metadata.priority === "number" && Number.isFinite(metadata.priority) ? metadata.priority : 0,
+            pluginId: typeof metadata.pluginId === "string" ? metadata.pluginId : pluginDir,
+            contributionId: typeof metadata.contributionId === "string" ? metadata.contributionId : contributionDir,
+            title: typeof metadata.title === "string" ? metadata.title : contributionDir,
+            body,
+          });
+        } catch {
+          // A partially written or manually damaged projection is ignored. The
+          // backend reconciles it from the immutable bundle on the next read.
+        }
+      }
+    }
+    matches.sort((left, right) => left.priority - right.priority || left.pluginId.localeCompare(right.pluginId) || left.contributionId.localeCompare(right.contributionId));
+    return matches.map((item) => `## Plugin instruction: ${item.title}\n\n${item.body}`);
+  }
+
   /* ----------------------------- workspace files ----------------------------- */
 
   /**
@@ -922,6 +956,25 @@ export class SessionManager {
     await this.ensureLayoutForPath(rel);
     const abs = this.resolveManagedPath(sid, rel).abs;
     return readFile(abs);
+  }
+
+  /** Bounded random-access read used by opaque preview file handles. */
+  async readSessionFileRange(sid: string, rel: string, start: number, end?: number): Promise<{ buffer: Buffer; start: number; end: number; totalSize: number }> {
+    await this.ensureLayoutForPath(rel);
+    const abs = this.resolveManagedPath(sid, rel).abs;
+    const info = await stat(abs);
+    if (!info.isFile()) throw new Error("path is not a file");
+    if (!Number.isSafeInteger(start) || start < 0 || start >= info.size) throw new Error("range start is outside the file");
+    const resolvedEnd = end === undefined ? Math.min(info.size - 1, start + 8 * 1024 * 1024 - 1) : Math.min(end, info.size - 1);
+    if (!Number.isSafeInteger(resolvedEnd) || resolvedEnd < start) throw new Error("invalid file range");
+    const length = resolvedEnd - start + 1;
+    if (length > 8 * 1024 * 1024) throw new Error("one range read is limited to 8 MiB");
+    const handle = await open(abs, "r");
+    try {
+      const buffer = Buffer.allocUnsafe(length);
+      const { bytesRead } = await handle.read(buffer, 0, length, start);
+      return { buffer: buffer.subarray(0, bytesRead), start, end: start + bytesRead - 1, totalSize: info.size };
+    } finally { await handle.close(); }
   }
 
   /** Produce bounded derived data for the trusted neuroscience preview worker. */
@@ -1209,6 +1262,10 @@ export class SessionManager {
       // agents where it lives (absolute path) so they can read/use it as input.
       if (this.sharedDir) {
         persona = withSharedRootDirective(persona, this.sharedDir);
+      }
+      if (domainResources === "full") {
+        const pluginInstructions = await this.loadAgentInstructionFragments(name, role);
+        if (pluginInstructions.length) persona = `${persona.trim()}\n\n# Enabled plugin instructions\n\n${pluginInstructions.join("\n\n")}`;
       }
     }
     return persona;
@@ -1895,6 +1952,7 @@ export class SessionManager {
     const hasTargetActivity = targets.some((agent) =>
       agent!.status === "running" || agent!.hasActiveTools()
     );
+    const hasQueuedMailbox = wholeSession && entry.mailbox.totalCount() > 0;
     const hasDelivery = [...this.deliveryLoops].some((key) =>
       key.startsWith(`${sessionId}:`) && (!agentName || key === `${sessionId}:${agentName}`)
     );
@@ -1902,6 +1960,7 @@ export class SessionManager {
       !hasTargetActivity
       && !hasDelivery
       && !hasTargetInput
+      && !hasQueuedMailbox
       && !(wholeSession && (entry.runActive || hasPendingInput))
     ) {
       return false;
@@ -1948,7 +2007,7 @@ export class SessionManager {
       this.emitSessionState(entry);
     }
     await entry.bus.flush();
-    return targets.length > 0 || childrenCancelled > 0;
+    return targets.length > 0 || childrenCancelled > 0 || hasQueuedMailbox || (wholeSession && hasPendingInput);
   }
 
   /** Interrupt exactly one currently executing, locally-cancellable tool. */
@@ -2436,6 +2495,8 @@ export class SessionManager {
    * turn), so an agent's `prompt` is never invoked concurrently.
    */
   private wakeAgent(sessionId: string, name: string): void {
+    const current = this.sessions.get(sessionId);
+    if (!current || current.workspaceOperationActive) return;
     const key = `${sessionId}:${name}`;
     if (this.deliveryLoops.has(key)) return;
     this.deliveryLoops.add(key);
@@ -2760,6 +2821,39 @@ export class SessionManager {
     return false;
   }
 
+  /** Restore-only gate: unlike UI runState, this includes Trace and queued work. */
+  private hasAnyAgentActivity(entry: SessionEntry): boolean {
+    if (entry.runActive || entry.userInputs.active || entry.userInputs.queue.length > 0) return true;
+    if (entry.subagents.list().some((run) => run.status === "queued" || run.status === "running")) return true;
+    for (const agent of entry.agents.values()) {
+      if (agent.status === "running" || agent.isStreaming || agent.hasActiveTools()) return true;
+    }
+    if ([...this.deliveryLoops].some((key) => key.startsWith(`${entry.id}:`))) return true;
+    return entry.mailbox.totalCount() > 0;
+  }
+
+  private beginWorkspaceOperation(entry: SessionEntry, action: "restore" | "roll back"): void {
+    if (entry.workspaceOperationActive) {
+      const error = new Error(`cannot ${action} while another workspace operation is active`);
+      (error as Error & { code?: string }).code = "SESSION_ACTIVE";
+      throw error;
+    }
+    // Set the gate before checking activity so no new delivery can win a race
+    // between the idle check and the first filesystem mutation.
+    entry.workspaceOperationActive = true;
+    if (this.hasAnyAgentActivity(entry)) {
+      entry.workspaceOperationActive = false;
+      const error = new Error(`cannot ${action} while an agent or queued task is active`);
+      (error as Error & { code?: string }).code = "SESSION_ACTIVE";
+      throw error;
+    }
+  }
+
+  private endWorkspaceOperation(entry: SessionEntry): void {
+    entry.workspaceOperationActive = false;
+    for (const agent of entry.mailbox.pendingAgents()) this.wakeAgent(entry.id, agent);
+  }
+
   /**
    * #70/#76: emit the authoritative live snapshot as a `CUSTOM:session_state`
    * event. This is the wholesale source the web Agents panel replaces its
@@ -2894,16 +2988,11 @@ export class SessionManager {
   ): Promise<TraceCausalRollbackResult | undefined> {
     const entry = this.sessions.get(sessionId);
     if (!entry) return undefined;
-    if (entry.workspaceOperationActive || this.deriveRunActive(entry)) {
-      const error = new Error("cannot roll back while the session is running");
-      (error as Error & { code?: string }).code = "SESSION_ACTIVE";
-      throw error;
-    }
-    const plan = entry.trace.getCausalRollbackPlan(nodeId);
-    if (!plan) return undefined;
-    const checkpointIds = (await entry.checkpoints.refs(plan.checkpointIds)).map((ref) => ref.id);
-    entry.workspaceOperationActive = true;
+    this.beginWorkspaceOperation(entry, "roll back");
     try {
+      const plan = entry.trace.getCausalRollbackPlan(nodeId);
+      if (!plan) return undefined;
+      const checkpointIds = (await entry.checkpoints.refs(plan.checkpointIds)).map((ref) => ref.id);
       const restored = await entry.checkpoints.restoreCausal(checkpointIds, stateToken);
       const previousStatuses = entry.trace.markNodesRolledBack(plan.affectedNodeIds, nodeId);
       const change = entry.trace.recordChange({
@@ -2919,7 +3008,7 @@ export class SessionManager {
       });
       return { nodeId, affectedNodeIds: plan.affectedNodeIds, recoveryCheckpointId: restored.recoveryCheckpointId, changeId: change.id };
     } finally {
-      entry.workspaceOperationActive = false;
+      this.endWorkspaceOperation(entry);
     }
   }
 
@@ -2930,12 +3019,7 @@ export class SessionManager {
   ): Promise<TraceRestoreResult | undefined> {
     const entry = this.sessions.get(sessionId);
     if (!entry) return undefined;
-    if (entry.workspaceOperationActive || this.deriveRunActive(entry)) {
-      const error = new Error("cannot restore while the session is running");
-      (error as Error & { code?: string }).code = "SESSION_ACTIVE";
-      throw error;
-    }
-    entry.workspaceOperationActive = true;
+    this.beginWorkspaceOperation(entry, "restore");
     try {
       const restored = await entry.checkpoints.restore(checkpointId, stateToken);
       const [checkpoint] = await entry.checkpoints.refs([checkpointId]);
@@ -2962,7 +3046,7 @@ export class SessionManager {
       });
       return { ...restored, changeId: change.id };
     } finally {
-      entry.workspaceOperationActive = false;
+      this.endWorkspaceOperation(entry);
     }
   }
 

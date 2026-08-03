@@ -21,6 +21,15 @@ describe("Mailbox", () => {
     expect(await mb.read("principal")).toHaveLength(0);
   });
 
+  it("reports queued work across all inboxes without draining it", async () => {
+    const mb = new Mailbox("queued");
+    await mb.write(msg("trace", "trace"));
+    await mb.write(msg("audit", "auditor"));
+    expect(mb.totalCount()).toBe(2);
+    expect(mb.pendingAgents().sort()).toEqual(["auditor", "trace"]);
+    expect(mb.count("trace")).toBe(1);
+  });
+
   it("persists to disk and recovers after a crash", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bp-mb-"));
     try {

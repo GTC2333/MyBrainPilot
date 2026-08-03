@@ -1251,7 +1251,9 @@ relationship.
 
 Supply possible parents through parent_candidates on create_trace_node or
 update_trace_node. You only propose candidates; Auditor confirms or rejects
-them. Never recreate a rejected candidate without materially new evidence.
+them. Never recreate a rejected candidate without materially new evidence. The
+Host supplies a hidden Session Start parent until a more specific parent is
+confirmed; never propose or edit that structural root yourself.
 
 The Host automatically binds the current source record and checkpoint to your
 create/update call. Do not pass record ids or checkpoint ids. Revoked nodes are

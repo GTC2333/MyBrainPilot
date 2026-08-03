@@ -147,6 +147,20 @@ export class Mailbox {
     return this.inbox(agent).length;
   }
 
+  /** Total queued messages across every inbox, without creating a new inbox. */
+  totalCount(): number {
+    let total = 0;
+    for (const box of this.inboxes.values()) total += box.length;
+    return total;
+  }
+
+  /** Agents whose queued messages should be woken after a workspace operation. */
+  pendingAgents(): string[] {
+    return [...this.inboxes.entries()]
+      .filter(([, box]) => box.length > 0)
+      .map(([agent]) => agent);
+  }
+
   private inboxPath(agent: string): string | undefined {
     if (!this.baseDir) return undefined;
     return join(this.baseDir, `${agent}.json`);

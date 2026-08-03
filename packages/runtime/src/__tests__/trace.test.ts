@@ -26,14 +26,14 @@ describe("GraphOfTrace onChange (#79)", () => {
 
   it("createChainedNode no longer manufactures chronology edges", () => {
     const g = new GraphOfTrace("s");
-    const root = g.createChainedNode({ title: "root", agent: "principal" });
-    expect(root.parents).toEqual([]); // first node is a root
-    expect(root.metadata?.auto).toBe(true);
+    const first = g.createChainedNode({ title: "root", agent: "principal" });
+    const sessionRootId = g.getGraphV2().meta.rootNodeId!;
+    expect(first.parentIds).toEqual([sessionRootId]);
+    expect(first.metadata?.auto).toBe(true);
 
     const next = g.createChainedNode({ title: "next", agent: "principal" });
-    expect(next.parents).toEqual([]);
-    expect(next.parentIds).toEqual([]);
-    expect(g.getNode(root.id)!.childIds).not.toContain(next.id);
+    expect(next.parentIds).toEqual([sessionRootId]);
+    expect(g.getNode(first.id)!.childIds).not.toContain(next.id);
   });
 
   it("getLastNodeId tracks the most recent create", () => {
@@ -137,6 +137,6 @@ describe("GraphOfTrace onChange (#79)", () => {
     g.load({ meta: { sessionId: "s" }, nodes: [older, newer] });
     expect(g.getLastNodeId()).toBe("n2");
     const chained = g.createChainedNode({ title: "after-restore" });
-    expect(chained.parentIds).toEqual([]);
+    expect(chained.parentIds).toEqual([g.getGraphV2().meta.rootNodeId]);
   });
 });
