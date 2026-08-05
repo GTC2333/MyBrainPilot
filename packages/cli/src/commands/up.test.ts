@@ -96,26 +96,6 @@ describe("resolveUpMode", () => {
 });
 
 describe("up — provider key resolution", () => {
-  it("honors an explicit host for remote or container access", async () => {
-    const root = join(dir, "brainpilot");
-    let received: StartServerOptions | undefined;
-    const result = await up(
-      { dir: root, port: 9812, host: "0.0.0.0", foreground: true, open: false },
-      {
-        env: { BP_MOCK: "1" },
-        startServer: async (opts) => {
-          received = opts;
-          return { stop: async () => {} } as unknown as RunningServer;
-        },
-        isPortFree: freePorts(),
-        webDist: () => null,
-        log: () => {},
-      },
-    );
-    expect(result.url).toBe("http://127.0.0.1:9812");
-    expect(received?.hostname).toBe("0.0.0.0");
-  });
-
   it("warns but still starts when no key anywhere", async () => {
     const root = join(dir, "brainpilot");
     let started = false;

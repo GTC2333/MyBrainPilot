@@ -22,10 +22,6 @@ export type { SubagentProfile } from "./subagent-profiles.js";
 
 export { GraphOfTrace } from "./trace.js";
 export { EventBus } from "./event-bus.js";
-export { SubagentManager } from "./subagent-manager.js";
-export type { SubagentInput, SubagentTask, SubagentResult, SubmittedSubagentResult } from "./subagent-manager.js";
-export { builtinSubagentProfiles, builtinSubagentTemplateFiles, loadSubagentProfile, allowedSubagentProfiles, SUBAGENT_FORBIDDEN_TOOL_NAMES } from "./subagent-profiles.js";
-export type { SubagentProfile } from "./subagent-profiles.js";
 export { ev, newMessageId, newRunId } from "./events.js";
 
 export { MockAgentSession } from "./mock-agent.js";
@@ -57,6 +53,16 @@ export { createServer, startServer } from "./server.js";
 export type { StartServerOptions } from "./server.js";
 
 export { McpBridge, loadMcpServersConfig, defaultMcpConnect } from "./mcp-bridge.js";
+export {
+  loadCompatPluginProjections,
+  makeCompatHooksExt,
+  runCompatHookEvent,
+} from "./compat-hooks.js";
+export type {
+  CompatHookEventName,
+  CompatHookResult,
+  CompatPluginProjection,
+} from "./compat-hooks.js";
 export type { McpServersConfig, McpServerSpec, McpClientLike, McpConnectFn } from "./mcp-bridge.js";
 
 export {
@@ -86,14 +92,11 @@ export {
 
 export { makeRouterSkillGuardExt } from "./extensions/router-skill-guard.js";
 export {
-  makeGotViewExt,
-  renderPrincipalGotView,
-  resolveGotViewMaxTokens,
-  principalGotViewEnabled,
-  isPrincipalGotViewEnabled,
-  estimateGotViewTokens,
-} from "./extensions/got-view.js";
-export type { GotViewRender, GotViewExtensionDeps } from "./extensions/got-view.js";
+  makeGoTContextExt,
+  renderGoTAuditContext,
+  renderPrincipalGoTContext,
+} from "./extensions/got-context.js";
+export type { GoTAuditContextInput, GoTContextDeps } from "./extensions/got-context.js";
 
 export { materializeSkills, resolveBundledSkillsDir } from "./materialize-skills.js";
 export type { MaterializeSkillsResult } from "./materialize-skills.js";

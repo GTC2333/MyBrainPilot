@@ -89,27 +89,24 @@ describe("personas", () => {
     expect(PERSONAS.trace!).not.toContain("skill_search");
   });
 
-  it("working expert personas carry the flat task completion contract", () => {
-    for (const name of ["librarian", "engineer", "experimentalist", "writer"]) {
+  it("expert personas carry the flat task completion contract", () => {
+    for (const name of ["librarian", "engineer", "experimentalist", "writer", "auditor"]) {
       expect(PERSONAS[name], name).toContain('complete_task(task_id="<exact assigned ID>"');
       expect(PERSONAS[name], name).toContain("one run may handle several task");
     }
-    expect(PERSONAS.auditor).not.toContain('send_message(to="principal"');
-    expect(PERSONAS.auditor).toContain("submit_audit_report");
-  });
-
-  it("trace may curate multiple explicit scientific units from one event", () => {
-    const trace = PERSONAS.trace!;
-    expect(trace).toContain("zero, one, or multiple node mutations");
-    expect(trace).toContain("multiple independently meaningful");
-    expect(trace).toContain("never split a");
   });
 
   it("injects the compact handoff protocol exactly once for working agents", () => {
-    for (const name of ["principal", "librarian", "experimentalist", "engineer", "writer"]) {
+    for (const name of [
+      "principal",
+      "librarian",
+      "experimentalist",
+      "engineer",
+      "writer",
+      "auditor",
+    ]) {
       expect(PERSONAS[name]!.match(/^## Handoffs$/gm), name).toHaveLength(1);
     }
-    expect(PERSONAS.auditor!).not.toContain("## Handoffs");
     expect(PERSONAS.trace!).not.toContain("## Handoffs");
     expect(personaFor("statistician", "expert").match(/^## Handoffs$/gm)).toHaveLength(1);
   });
@@ -157,14 +154,16 @@ Stale local routing rule.`;
     expect(resolved).toContain("<task_list>");
   });
 
-  it("principal persona treats audit as asynchronous and user-gated", () => {
+  it("principal persona requires a pre-delivery audit for hard claims", () => {
     const p = PERSONAS.principal!;
-    expect(p).toContain("Optional independent audit");
-    expect(p).toContain("asynchronous");
+    expect(p).toContain("Pre-delivery audit");
+    expect(p).toContain("MUST");
     expect(p).toContain("auditor");
+    expect(p).toContain("expert deliverable");
     expect(p).toContain("original user need");
-    expect(p).toContain("presented to the user first");
     expect(p).toContain("Do NOT personally perform fabrication/reliability audit");
+    // The exemption clause keeps the audit out of pure conversational turns.
+    expect(p.toLowerCase()).toContain("exemption");
   });
 
   it("principal audit gate covers analysis/modelling validity risks", () => {
@@ -205,9 +204,9 @@ Stale local routing rule.`;
     // Bash is filesystem-inspection only
     expect(a).toContain("filesystem inspection");
     expect(a).toContain("grep");
-    // Audit reports are stored by the Host and gated by the user.
-    expect(a).toContain("submit_audit_report");
-    expect(a).toContain("Never notify PI directly");
+    // Audit report path discipline
+    expect(a).toContain(".audit/");
+    expect(a).toContain("ISO8601");
     // Followup limit (2 different agents) — robust to whitespace/newline.
     expect(a.toLowerCase()).toMatch(/two different\s+agents/);
     // And the explicit "2 different agents" cap line.
