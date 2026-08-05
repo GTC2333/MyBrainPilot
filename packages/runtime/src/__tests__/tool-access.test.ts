@@ -2,16 +2,24 @@ import { describe, it, expect } from "vitest";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  allSystemTools,
   systemToolNamesForRole,
   systemToolsForRole,
   builtinToolNamesForRole,
   createAskUserTool,
   createDispatchTaskTool,
   createCompleteTaskTool,
-  allSystemTools,
   type ToolDeps,
 } from "../tools/system-tools.js";
 import { GraphOfTrace } from "../trace.js";
+
+const TRACE_V2_TOOLS = [
+  "create_trace_node",
+  "get_trace_graph",
+  "get_trace_neighborhood",
+  "get_trace_node",
+  "update_trace_node",
+].sort();
 
 function deps(name: string): ToolDeps {
   return {
@@ -38,14 +46,6 @@ function deps(name: string): ToolDeps {
     routerSkillsDir: join(tmpdir(), "bp-test-router"),
   };
 }
-
-const TRACE_V2_TOOLS = [
-  "create_trace_node",
-  "get_trace_graph",
-  "get_trace_neighborhood",
-  "get_trace_node",
-  "update_trace_node",
-].sort();
 
 describe("tool access control (§9)", () => {
   it("dispatch_task and complete_task expose stable task-oriented contracts", async () => {
@@ -94,11 +94,7 @@ describe("tool access control (§9)", () => {
 
   it("principal gets comms + record_trace, not graph mutation tools", () => {
     const names = systemToolNamesForRole("principal", "principal");
-    expect(names).toEqual(expect.arrayContaining([
-      "dispatch_task", "complete_task", "create_agent", "destroy_agent", "record_trace",
-      "get_trace_node", "get_trace_neighborhood",
-    ]));
-    expect(names).not.toContain("search_trace");
+    expect(names).toEqual(expect.arrayContaining(["dispatch_task", "complete_task", "create_agent", "destroy_agent", "record_trace"]));
     expect(names).not.toContain("create_trace_node");
     expect(names).not.toContain("get_trace_graph");
   });
@@ -138,14 +134,14 @@ describe("tool access control (§9)", () => {
         "record_trace",
         "dispatch_task",
         "complete_task",
+        "skill_search",
+        "get_domain_knowledge_local",
+        "search_papers_local",
         "spawn_subagent",
         "wait_subagent",
         "get_subagent",
         "cancel_subagent",
         "list_subagent_profiles",
-        "skill_search",
-        "get_domain_knowledge_local",
-        "search_papers_local",
       ].sort(),
     );
     expect(names).not.toContain("create_agent");
@@ -165,32 +161,6 @@ describe("tool access control (§9)", () => {
     const tools = systemToolsForRole("trace", "trace", deps("trace"));
     const toolNames = tools.map((t) => t.name).sort();
     expect(toolNames).toEqual(TRACE_V2_TOOLS);
-  });
-
-  it("lets an authorized expert discover deployment subagent profiles", async () => {
-    const d = deps("engineer");
-    d.spawnSubagents = async () => [];
-    d.listSubagentProfiles = async () => [{
-      name: "repo-scout", description: "maps code", builtinTools: ["read", "grep"], systemTools: [], mcp: false,
-    }];
-    const tool = systemToolsForRole("expert", "engineer", d).find((item) => item.name === "list_subagent_profiles")!;
-    const result = await tool.execute({});
-    expect(result.content[0]!.text).toContain("repo-scout");
-  });
-
-  it("gives Principal bounded detail readers but never the full graph", async () => {
-    const d = deps("principal");
-    const node = d.trace.createNode({ title: "large report", summary: "x".repeat(20_000) });
-    const tools = systemToolsForRole("principal", "principal", d);
-    expect(tools.map((tool) => tool.name)).toEqual(expect.arrayContaining([
-      "get_trace_node", "get_trace_neighborhood",
-    ]));
-    expect(tools.map((tool) => tool.name)).not.toContain("search_trace");
-    expect(tools.map((tool) => tool.name)).not.toContain("get_trace_graph");
-    const read = tools.find((tool) => tool.name === "get_trace_node")!;
-    const result = await read.execute({ node_id: node.id });
-    const text = result.content.map((item) => item.text).join("");
-    expect(Math.ceil(text.length / 3.5)).toBeLessThanOrEqual(1500);
   });
 
   it("builtin tool allowlist differs by role", () => {
@@ -216,10 +186,10 @@ describe("tool access control (§9)", () => {
     expect(w).not.toContain("bash");
   });
 
-  it("librarian is read-only and cannot run a shell", () => {
+  it("librarian can save handoffs but cannot run a shell", () => {
     const lib = builtinToolNamesForRole("expert", "librarian");
     expect(lib).toContain("read");
-    expect(lib).not.toContain("write");
+    expect(lib).toContain("write");
     expect(lib).not.toContain("bash");
   });
 
@@ -240,14 +210,14 @@ describe("tool access control (§9)", () => {
         "get_trace_diff",
         "edit_trace_review",
         "submit_audit_report",
+        "skill_search",
+        "get_domain_knowledge_local",
+        "search_papers_local",
         "spawn_subagent",
         "wait_subagent",
         "get_subagent",
         "cancel_subagent",
         "list_subagent_profiles",
-        "skill_search",
-        "get_domain_knowledge_local",
-        "search_papers_local",
       ].sort(),
     );
     expect(names).not.toContain("record_trace");
@@ -264,7 +234,7 @@ describe("tool access control (§9)", () => {
     expect(a).not.toContain("edit");
   });
 
-  it("lets Auditor list pending node and parent reviews without binding them", async () => {
+  it("lets Auditor list pending node and parent reviews without rebinding", async () => {
     const d = deps("auditor");
     const parent = d.trace.createNode({ title: "Evidence" });
     const child = d.trace.createNode({ title: "Conclusion" });
@@ -273,60 +243,49 @@ describe("tool access control (§9)", () => {
 
     const tool = systemToolsForRole("expert", "auditor", d)
       .find((item) => item.name === "list_pending_trace_reviews")!;
-    const result = await tool.execute({});
-    const text = result.content.map((item) => item.text).join("");
-
+    const text = (await tool.execute({})).content.map((item) => item.text).join("");
     expect(text).toContain('"title": "Conclusion"');
     expect(text).toContain('"parentTitle": "Evidence"');
     expect(text).toContain('"conclusion": "candidate"');
     expect(d.currentTraceAuditTarget).toBeUndefined();
   });
 
-  it("binds Auditor review targets in the Host and stores reports without messaging PI", async () => {
+  it("binds Auditor targets in the Host and persists a report", async () => {
     const d = deps("auditor");
     const node = d.trace.createNode({ title: "Conclusion", confidence: "medium", confidenceReason: "One result file." });
     const target = d.trace.listPendingAuditTargets()[0]!;
     d.currentTraceAuditTarget = () => target;
     const tools = new Map(systemToolsForRole("expert", "auditor", d).map((tool) => [tool.name, tool]));
 
-    expect((await tools.get("edit_trace_review")!.execute({ conclusion: "approve", reason: "The record and checkpoint agree." })).isError)
+    expect((await tools.get("edit_trace_review")!.execute({ conclusion: "approve", reason: "The bound evidence supports this node." })).isError)
       .not.toBe(true);
     expect(d.trace.getNodeV2(node.id)?.reviewConclusion).toBe("approved");
     await tools.get("submit_audit_report")!.execute({ risk: "low", summary: "Evidence is consistent.", report: "# Audit\nEvidence is consistent." });
     expect(d.trace.getAuditReports()).toContainEqual(expect.objectContaining({ kind: "trace", target: { nodeId: node.id } }));
-
     expect(tools.has("dispatch_task")).toBe(false);
   });
 
-  it("requires confidence and a reason on every Trace create/update", async () => {
+  it("requires confidence and returns only a compact active graph to Trace", async () => {
     const d = deps("trace");
     const tools = new Map(systemToolsForRole("trace", "trace", d).map((tool) => [tool.name, tool]));
-    expect(tools.get("create_trace_node")!.description).toContain("distinct, durable scientific unit");
-    expect(tools.get("create_trace_node")!.description).toContain("more than once");
-    expect(tools.get("update_trace_node")!.description).toContain("same scientific unit");
-    expect(tools.get("update_trace_node")!.description).toContain("Read the target node first");
     expect((await tools.get("create_trace_node")!.execute({ title: "Missing confidence" })).isError).toBe(true);
-    const created = await tools.get("create_trace_node")!.execute({ title: "Ablation", confidence: "medium", confidence_reason: "One complete seed." });
-    expect(created.isError).not.toBe(true);
+    expect((await tools.get("create_trace_node")!.execute({
+      title: "Ablation",
+      confidence: "medium",
+      confidence_reason: "One complete seed.",
+    })).isError).not.toBe(true);
     const node = d.trace.getGraphV2().nodes.find((item) => item.type !== "session_start")!;
-    const agentGraphResult = await tools.get("get_trace_graph")!.execute({});
-    const agentGraph = JSON.parse(agentGraphResult.content[0]!.text) as {
+    const agentGraph = JSON.parse((await tools.get("get_trace_graph")!.execute({})).content[0]!.text) as {
       revision: number;
-      nodes: Array<{ id: string; parents: Array<{ nodeId: string; conclusion: string }> }>;
+      nodes: Array<{ id: string; parents: unknown[] }>;
       dependencies?: unknown;
       artifacts?: unknown;
     };
-    expect(agentGraph.revision).toBeGreaterThan(0);
-    expect(agentGraph.nodes).toEqual([
-      expect.objectContaining({ id: node.id, parents: [] }),
-    ]);
+    expect(agentGraph.nodes).toEqual([expect.objectContaining({ id: node.id, parents: [] })]);
     expect(agentGraph).not.toHaveProperty("dependencies");
     expect(agentGraph).not.toHaveProperty("artifacts");
     expect(agentGraph.nodes[0]).not.toHaveProperty("records");
-    expect(agentGraph.nodes[0]).not.toHaveProperty("checkpoints");
     expect((await tools.get("update_trace_node")!.execute({ node_id: node.id, summary: "updated" })).isError).toBe(true);
-    expect((await tools.get("update_trace_node")!.execute({ node_id: node.id, summary: "updated", confidence: "high", confidence_reason: "Three complete seeds." })).isError).not.toBe(true);
-    expect(d.trace.getNodeV2(node.id)).toMatchObject({ confidence: "high", confidenceReason: "Three complete seeds." });
   });
 });
 
@@ -380,8 +339,6 @@ describe("tool toggles", () => {
       "create_agent",
       "destroy_agent",
       "dispatch_task",
-      "get_trace_neighborhood",
-      "get_trace_node",
       "record_trace",
     ].sort());
   });

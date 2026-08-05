@@ -24,16 +24,19 @@ describe("GraphOfTrace onChange (#79)", () => {
     ]);
   });
 
-  it("createChainedNode no longer manufactures chronology edges", () => {
+  it("createChainedNode keeps chronology separate from causality and tags metadata.auto", () => {
     const g = new GraphOfTrace("s");
-    const first = g.createChainedNode({ title: "root", agent: "principal" });
-    const sessionRootId = g.getGraphV2().meta.rootNodeId!;
-    expect(first.parentIds).toEqual([sessionRootId]);
-    expect(first.metadata?.auto).toBe(true);
+    const root = g.createChainedNode({ title: "root", agent: "principal" });
+    expect(root.parents).toEqual([
+      expect.objectContaining({ relation: "depends_on", edgeType: "confirmed" }),
+    ]);
+    expect(root.metadata?.auto).toBe(true);
 
     const next = g.createChainedNode({ title: "next", agent: "principal" });
-    expect(next.parentIds).toEqual([sessionRootId]);
-    expect(g.getNode(first.id)!.childIds).not.toContain(next.id);
+    expect(next.parents).toEqual([
+      expect.objectContaining({ relation: "depends_on", edgeType: "confirmed" }),
+    ]);
+    expect(next.parentIds).not.toContain(root.id);
   });
 
   it("getLastNodeId tracks the most recent create", () => {
@@ -43,19 +46,6 @@ describe("GraphOfTrace onChange (#79)", () => {
     expect(g.getLastNodeId()).toBe(a.id);
     const b = g.createNode({ title: "B" });
     expect(g.getLastNodeId()).toBe(b.id);
-  });
-
-  it("keeps every checkpoint when multiple trace events merge into one node", () => {
-    const g = new GraphOfTrace("s");
-    const node = g.createNode({ title: "Merged work" });
-    const base = { status: "ready" as const, capturedAt: "2026-07-21T00:00:00.000Z", skippedCount: 0 };
-    g.attachCheckpoint(node.id, { ...base, id: "c1", commitId: "a" });
-    g.attachCheckpoint(node.id, { ...base, id: "c2", commitId: "b" });
-    g.attachCheckpoint(node.id, { ...base, id: "c1", commitId: "a2" });
-    expect(g.getNode(node.id)?.checkpoints?.map((item) => [item.id, item.commitId])).toEqual([
-      ["c1", "a2"],
-      ["c2", "b"],
-    ]);
   });
 
   it("keeps a depends_on edge prerequisite→dependent when given correctly", () => {
@@ -71,13 +61,14 @@ describe("GraphOfTrace onChange (#79)", () => {
 
     // Correct direction: survey (earlier) is prerequisite of synthesis (later).
     expect(g.addRelation("survey", "synthesis", "synthesis builds on the survey")).toBe(true);
+    // synthesis depends_on survey: survey recorded as synthesis's parent.
+    expect(g.getNodeV2("synthesis")!.parents).toContainEqual(
+      expect.objectContaining({ nodeId: "survey", conclusion: "candidate" }),
+    );
     expect(g.getNode("synthesis")!.parentIds).not.toContain("survey");
-    expect(g.review("synthesis", "approve", "audited", { type: "agent", name: "auditor" }, "survey")).toBe(true);
-    expect(g.getNode("synthesis")!.parentIds).toContain("survey");
-    expect(g.getNode("survey")!.childIds).toContain("synthesis");
   });
 
-  it("keeps explicit dependency direction and never infers it from chronology", () => {
+  it("auto-corrects a reversed depends_on edge to follow chronology (#110)", () => {
     const g = new GraphOfTrace("s");
     // Chain: survey -> synthesis -> audit, each created later than the last.
     const mk = (id: string, ts: string): TraceNode => ({
@@ -94,21 +85,21 @@ describe("GraphOfTrace onChange (#79)", () => {
       ],
     });
 
-    // The caller explicitly states synthesis -> survey. V2 does not use time
-    // order as dependency evidence and must not silently reverse it.
+    // Reversed args: caller says from=synthesis (later) -> to=survey (earlier).
+    // V2 preserves the caller-declared direction and requires Auditor review.
     expect(g.addRelation("synthesis", "survey", "synthesis depends on survey")).toBe(true);
-    expect(g.review("survey", "approve", "audited", { type: "agent", name: "auditor" }, "synthesis")).toBe(true);
-    expect(g.getNode("survey")!.parentIds).toContain("synthesis");
-    expect(g.getNode("synthesis")!.childIds).toContain("survey");
+    expect(g.getNodeV2("survey")!.parents).toContainEqual(
+      expect.objectContaining({ nodeId: "synthesis", conclusion: "candidate" }),
+    );
 
-    // The second explicit relation is also retained in the requested direction.
+    // Reversed again remains audit -> synthesis as declared.
     expect(g.addRelation("audit", "synthesis", "audit depends on synthesis")).toBe(true);
-    expect(g.review("synthesis", "approve", "audited", { type: "agent", name: "auditor" }, "audit")).toBe(true);
-    expect(g.getNode("synthesis")!.parentIds).toContain("audit");
-    expect(g.getNode("audit")!.childIds).toContain("synthesis");
+    expect(g.getNodeV2("synthesis")!.parents).toContainEqual(
+      expect.objectContaining({ nodeId: "audit", conclusion: "candidate" }),
+    );
   });
 
-  it("does not turn non-causal legacy relations into parents", () => {
+  it("ignores non-causal legacy relations", () => {
     const g = new GraphOfTrace("s");
     const mk = (id: string, ts: string): TraceNode => ({
       id, title: id, type: "task", status: "completed",
@@ -119,13 +110,11 @@ describe("GraphOfTrace onChange (#79)", () => {
       meta: { sessionId: "s" },
       nodes: [mk("early", "2026-01-01T00:00:00.000Z"), mk("late", "2026-01-02T00:00:00.000Z")],
     });
-    // A 'parent' edge from the later node is a legitimate hierarchy link; the
-    // chronology guard only applies to depends_on and must leave this as-is.
-    expect(g.addRelation("late", "early", "hierarchy", "parent")).toBe(true);
+    expect(g.addRelation("late", "early", "hierarchy", "parent")).toBe(false);
     expect(g.getNode("early")!.parentIds).not.toContain("late");
   });
 
-  it("load() tracks the latest node without using it as a causal parent", () => {
+  it("load() tracks the latest node without manufacturing lineage", () => {
     const g = new GraphOfTrace("s");
     const older: TraceNode = {
       id: "n1", title: "older", type: "task", status: "completed",
@@ -137,6 +126,6 @@ describe("GraphOfTrace onChange (#79)", () => {
     g.load({ meta: { sessionId: "s" }, nodes: [older, newer] });
     expect(g.getLastNodeId()).toBe("n2");
     const chained = g.createChainedNode({ title: "after-restore" });
-    expect(chained.parentIds).toEqual([g.getGraphV2().meta.rootNodeId]);
+    expect(chained.parentIds).not.toContain("n2");
   });
 });

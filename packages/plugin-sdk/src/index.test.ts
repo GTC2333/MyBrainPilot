@@ -40,4 +40,21 @@ describe("plugin SDK compatibility", () => {
     expect(manifest?.contributes?.agentInstructions?.[0]?.targets).toEqual(["writer"]);
     expect(isPreviewPluginMessage({ type: "preview/read-range", rpcVersion: "1", token: "x", requestId: "r", handle: "primary", offset: 0, length: 64 })).toBe(true);
   });
+
+  it("uses standard npm SemVer ranges", () => {
+    const range = "^0.1.2 || >=1.0.0 <2.0.0";
+    expect(isBrainPilotVersionRange(range)).toBe(true);
+    expect(isBrainPilotVersionCompatible(range, "0.1.9")).toBe(true);
+    expect(isBrainPilotVersionCompatible(range, "0.2.0")).toBe(false);
+  });
+
+  it("rejects duplicate contribution ids and self-references", () => {
+    const invalid = { ...base, id: "org.example.invalid" };
+    expect(parsePluginManifest({ ...invalid, contributes: { skills: [
+      { id: "same", entry: "one/SKILL.md" },
+      { id: "same", entry: "two/SKILL.md" },
+    ] } })).toBeNull();
+    expect(parsePluginManifest({ ...invalid, dependencies: [{ id: invalid.id, version: "^1.0.0" }] })).toBeNull();
+    expect(parsePluginManifest({ ...invalid, conflicts: [invalid.id] })).toBeNull();
+  });
 });

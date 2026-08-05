@@ -5,7 +5,6 @@
  * What gets written (idempotent — existing files are never overwritten):
  *   - directory skeleton (bp_template/, bp_template/agents/, bp_template/skills/,
  *     .bp/, workspaces/, .runtime/logs/)
- *   - editable official subagent prompt.md + profile.json templates
  *   - providers.json + providers.example.json
  *   - mcp_servers.json + mcp_servers.example.json
  *   - skills/README.md + skills/example.md
@@ -207,24 +206,13 @@ auditor, trace.
 
 const SUBAGENTS_README = `# Subagent profiles
 
-This directory contains editable copies of BrainPilot's official leaf-worker
-profiles, including literature/evidence research, code execution, method review,
-repository scouting, external API research, and code review.
+This directory contains editable copies of BrainPilot's official isolated
+leaf-worker profiles. Edit a profile's prompt.md or profile.json, or add a new
+kebab-case directory with both files and a version-1 configuration.
 
-Official names: \`literature-scout\`, \`evidence-extractor\`, \`code-runner\`,
-\`method-reviewer\`, \`repo-scout\`, \`api-librarian\`, and \`code-reviewer\`.
-
-Edit an existing \`subagents/<profile>/prompt.md\` or \`profile.json\` to customize
-it. You may also add a new kebab-case profile directory. Custom profiles require
-both files and a version-1 config with description, allowedParents, tool lists,
-and MCP policy. Runtime validation rejects unknown tools and unsafe parent roles.
-
-Scaffolding never overwrites an existing file, so local edits are preserved.
-Delete an official profile directory and run scaffold/init again to restore the
-current built-in template.
-
-Subagents are leaf workers: runtime policy always removes messaging, user-input,
-trace-mutation, agent-management, and further spawning tools.
+Scaffolding never overwrites existing files. Runtime validation rejects unknown
+tools and unsafe parent roles. Leaf workers cannot contact users or agents,
+mutate the parent trace, manage agents, or spawn further children.
 `;
 
 export interface ScaffoldOptions {

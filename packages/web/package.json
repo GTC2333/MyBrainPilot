@@ -33,6 +33,7 @@
     "@brainpilot/plugin-sdk": "^0.1.2"
   },
   "devDependencies": {
+    "@brainpilot/plugin-sdk": "^0.1.2",
     "@brainpilot/protocol": "^0.1.2",
     "@fontsource-variable/geist": "^5.2.9",
     "@fontsource-variable/geist-mono": "^5.2.8",

@@ -6,17 +6,12 @@ import {
   isSafePluginPath,
   parsePublishablePluginManifest,
   type PluginEnvironment,
+  type PluginCompatibilityIssue,
   type PluginManifest,
 } from "./index.js";
 
 export type CompatibilityIssueSeverity = "error" | "warning";
-
-export interface CompatibilityIssue {
-  code: string;
-  severity: CompatibilityIssueSeverity;
-  message: string;
-  subject?: string;
-}
+export type CompatibilityIssue = PluginCompatibilityIssue;
 
 export interface PluginCompatibilityHost {
   brainpilotVersion: string;

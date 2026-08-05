@@ -65,31 +65,18 @@ import {
 import { computeKbInventory } from "./kb-inventory.js";
 import {
   installPlugin,
-  isFileContextBridgeEnabled,
+  listEnabledPreviewers,
   listInstalledPlugins,
   listMarketplace,
   listMarketplaceSourceStatuses,
   listPluginUpdates,
-  listEnabledPreviewers,
-  listEnabledPluginApps,
-  readEnabledPluginUi,
-  readEnabledPluginAsset,
   preflightPluginCompatibility,
-  setPluginEnabled,
+  readEnabledPluginAsset,
   rollbackPlugin,
+  setPluginEnabled,
   uninstallPlugin,
   updatePlugin,
 } from "./plugins.js";
-import {
-  configurePluginService,
-  connectPluginService,
-  listPluginServiceConnections,
-  queryKnowledgeService,
-  removePluginServiceConnections,
-  searchLiteratureService,
-  setLiteratureSubscription,
-  setPluginServiceEnabled,
-} from "./plugin-services.js";
 
 export interface CreateAppOptions {
   orchestrator: Orchestrator;
@@ -219,9 +206,6 @@ export function createApp(options: CreateAppOptions): Hono {
   api.get("/sessions/:id/trace", forward("getTrace", { idParam: "id" }));
   api.get("/sessions/:id/trace/changes", forward("getTraceChanges", { idParam: "id", withQuery: true }));
   api.get("/sessions/:id/audits", forward("getAuditReports", { idParam: "id" }));
-  api.post("/sessions/:id/audits/:auditId/share-with-pi", forward("shareAuditReportWithPi", {
-    params: { id: "id", auditId: "auditId" },
-  }));
   api.post("/sessions/:id/trace/dependencies/:dependencyId/decision", forward("decideTraceDependency", {
     params: { id: "id", dependencyId: "dependencyId" }, withBody: true,
   }));
@@ -270,7 +254,6 @@ export function createApp(options: CreateAppOptions): Hono {
   api.get("/sandbox/:id/files", forward("listFiles", { idParam: "id", withQuery: true }));
   api.get("/sandbox/:id/files/content", forward("readFile", { idParam: "id", withQuery: true }));
   api.get("/sandbox/:id/files/raw", forward("readRawFile", { idParam: "id", withQuery: true, withRange: true }));
-  api.get("/sandbox/:id/files/neuro-preview", forward("previewNeuroFile", { idParam: "id", withQuery: true }));
   api.delete("/sandbox/:id/files", forward("deleteFile", { idParam: "id", withQuery: true }));
   // #47/#256: file upload. A base64 JSON body goes through the buffered
   // `forward` helper; a raw `application/octet-stream` body is streamed to the
@@ -475,104 +458,30 @@ export function createApp(options: CreateAppOptions): Hono {
     return c.body(null, 204);
   });
 
-  // ---- Plugin marketplace control plane ---------------------------------
-  // The catalogue is deployment-curated at <dataDir>/plugins/marketplace.json.
-  // Installed UI is served only for enabled previewers and executes in the
-  // browser's sandboxed iframe host, never inside this backend process.
+  // ---- Plugin marketplace control plane -------------------------------
   api.get("/plugins/marketplace", async (c) => c.json(await listMarketplace(dataDir)));
   api.get("/plugins/sources", async (c) => c.json(await listMarketplaceSourceStatuses(dataDir)));
   api.get("/plugins/installed", async (c) => c.json(await listInstalledPlugins(dataDir)));
   api.get("/plugins/updates", async (c) => c.json(await listPluginUpdates(dataDir)));
+  api.get("/plugins/enabled-previewers", async (c) => c.json(await listEnabledPreviewers(dataDir)));
   api.get("/plugins/compatibility", async (c) => {
     try {
       const version = c.req.query("brainpilotVersion") ?? pkg.version;
-      const requestedEnvironment = c.req.query("environment");
-      const environment = requestedEnvironment === "cloud" || requestedEnvironment === "browser" ? requestedEnvironment : "local";
+      const requested = c.req.query("environment");
+      const environment = requested === "cloud" || requested === "browser" ? requested : "local";
       return c.json(await preflightPluginCompatibility(dataDir, version, environment));
-    } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
-  });
-  api.get("/plugins/enabled-previewers", async (c) => c.json(await listEnabledPreviewers(dataDir)));
-  api.get("/plugins/enabled-apps", async (c) => c.json(await listEnabledPluginApps(dataDir)));
-  api.get("/plugins/file-context-enabled", async (c) => c.json({ enabled: await isFileContextBridgeEnabled(dataDir) }));
-  api.get("/plugins/services", async (c) => c.json(await listPluginServiceConnections(dataDir)));
-  api.put("/plugins/services/:pluginId/:contributionId", async (c) => {
-    try {
-      const body = await safeJson(c);
-      if (typeof body.baseUrl !== "string") return c.json({ error: "baseUrl is required" }, 400);
-      return c.json(await configurePluginService(dataDir, c.req.param("pluginId"), c.req.param("contributionId"), body.baseUrl));
-    } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
-  });
-  api.post("/plugins/services/:pluginId/:contributionId/subscribe", async (c) => {
-    try {
-      const body = await safeJson(c);
-      return c.json(await setLiteratureSubscription(dataDir, c.req.param("pluginId"), c.req.param("contributionId"), body.subscribed === true));
-    } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
-  });
-  api.post("/plugins/services/:pluginId/:contributionId/connect", async (c) => {
-    try { return c.json(await connectPluginService(dataDir, c.req.param("pluginId"), c.req.param("contributionId"))); }
-    catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
-  });
-  api.put("/plugins/services/:pluginId/:contributionId/enabled", async (c) => {
-    try {
-      const body = await safeJson(c);
-      return c.json(await setPluginServiceEnabled(dataDir, c.req.param("pluginId"), c.req.param("contributionId"), body.enabled === true));
-    } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
-  });
-  api.post("/plugins/services/:pluginId/:contributionId/query", async (c) => {
-    try {
-      const body = await safeJson(c);
-      if (typeof body.query !== "string") return c.json({ error: "query is required" }, 400);
-      return c.json(await queryKnowledgeService(dataDir, c.req.param("pluginId"), c.req.param("contributionId"), { query: body.query, ...(typeof body.collectionId === "string" ? { collectionId: body.collectionId } : {}), ...(typeof body.limit === "number" ? { limit: body.limit } : {}) }));
-    } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
-  });
-  api.post("/plugins/services/:pluginId/:contributionId/search", async (c) => {
-    try {
-      const body = await safeJson(c);
-      if (typeof body.query !== "string") return c.json({ error: "query is required" }, 400);
-      return c.json(await searchLiteratureService(dataDir, c.req.param("pluginId"), c.req.param("contributionId"), { query: body.query, ...(typeof body.limit === "number" ? { limit: body.limit } : {}) }));
-    } catch (error) { return c.json({ error: error instanceof Error ? error.message : String(error) }, 400); }
-  });
-  api.get("/plugins/:id/:version/ui", async (c) => {
-    const html = await readEnabledPluginUi(dataDir, c.req.param("id"), c.req.param("version"));
-    if (html === null) return c.json({ error: "enabled plugin UI not found" }, 404);
-    c.header("Content-Type", "text/html; charset=utf-8");
-    c.header("Cache-Control", "no-store");
-    c.header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; font-src 'none'; frame-ancestors 'self'");
-    c.header("X-Content-Type-Options", "nosniff");
-    return c.body(html);
-  });
-  api.get("/plugins/:id/:version/assets/*", async (c) => {
-    const encodedAsset = c.req.path.split("/assets/")[1] ?? "";
-    let asset = "";
-    try { asset = encodedAsset.split("/").map(decodeURIComponent).join("/"); } catch { return c.json({ error: "invalid plugin asset path" }, 400); }
-    const bytes = await readEnabledPluginAsset(dataDir, c.req.param("id"), c.req.param("version"), asset);
-    if (bytes === null) return c.json({ error: "enabled plugin asset not found" }, 404);
-    const extension = asset.split(".").pop()?.toLowerCase();
-    const contentType = extension === "js" || extension === "mjs" ? "text/javascript; charset=utf-8"
-      : extension === "css" ? "text/css; charset=utf-8"
-        : extension === "html" ? "text/html; charset=utf-8"
-          : extension === "json" ? "application/json; charset=utf-8"
-            : extension === "wasm" ? "application/wasm"
-              : extension === "svg" ? "image/svg+xml"
-                : extension === "png" ? "image/png"
-                  : "application/octet-stream";
-    c.header("Content-Type", contentType);
-    c.header("Cache-Control", "no-store");
-    c.header("X-Content-Type-Options", "nosniff");
-    if (extension === "html") c.header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'self'");
-    return c.body(bytes as unknown as ArrayBuffer);
+    } catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
+    }
   });
   api.post("/plugins/install", async (c) => {
     const body = await safeJson(c);
-    const id = typeof body.id === "string" ? body.id : "";
-    const version = typeof body.version === "string" ? body.version : undefined;
-    if (!id) return c.json({ error: "plugin id is required" }, 400);
+    if (typeof body.id !== "string" || !body.id) return c.json({ error: "plugin id is required" }, 400);
     try {
-      const installed = await installPlugin(dataDir, id, version);
-      if (!installed) return c.json({ error: "plugin not found in marketplace" }, 404);
-      return c.json(installed, 201);
+      const installed = await installPlugin(dataDir, body.id, typeof body.version === "string" ? body.version : undefined);
+      return installed ? c.json(installed, 201) : c.json({ error: "plugin not found in marketplace" }, 404);
     } catch (error) {
-      return c.json({ error: (error as Error).message }, 400);
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
     }
   });
   api.put("/plugins/:id/enabled", async (c) => {
@@ -580,36 +489,51 @@ export function createApp(options: CreateAppOptions): Hono {
     if (typeof body.enabled !== "boolean") return c.json({ error: "enabled must be boolean" }, 400);
     try {
       const installed = await setPluginEnabled(dataDir, c.req.param("id"), body.enabled);
-      if (!installed) return c.json({ error: "plugin not installed" }, 404);
-      return c.json(installed);
+      return installed ? c.json(installed) : c.json({ error: "plugin not installed" }, 404);
     } catch (error) {
-      return c.json({ error: (error as Error).message }, 400);
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
     }
   });
   api.post("/plugins/:id/update", async (c) => {
     try {
       const installed = await updatePlugin(dataDir, c.req.param("id"));
-      if (!installed) return c.json({ error: "plugin not installed" }, 404);
-      return c.json(installed);
+      return installed ? c.json(installed) : c.json({ error: "plugin not installed" }, 404);
     } catch (error) {
-      return c.json({ error: (error as Error).message }, 400);
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
     }
   });
   api.post("/plugins/:id/rollback", async (c) => {
     try {
       const installed = await rollbackPlugin(dataDir, c.req.param("id"));
-      if (!installed) return c.json({ error: "plugin not installed" }, 404);
-      return c.json(installed);
+      return installed ? c.json(installed) : c.json({ error: "plugin not installed" }, 404);
     } catch (error) {
-      return c.json({ error: (error as Error).message }, 400);
+      return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
     }
   });
   api.delete("/plugins/:id", async (c) => {
-    const id = c.req.param("id");
-    const deleted = await uninstallPlugin(dataDir, id);
-    if (!deleted) return c.json({ error: "plugin not installed" }, 404);
-    await removePluginServiceConnections(dataDir, id);
-    return c.body(null, 204);
+    return await uninstallPlugin(dataDir, c.req.param("id"))
+      ? c.body(null, 204)
+      : c.json({ error: "plugin not installed" }, 404);
+  });
+  api.get("/plugins/:id/:version/assets/*", async (c) => {
+    const encodedAsset = c.req.path.split("/assets/")[1] ?? "";
+    let asset: string;
+    try { asset = encodedAsset.split("/").map(decodeURIComponent).join("/"); }
+    catch { return c.json({ error: "invalid plugin asset path" }, 400); }
+    const bytes = await readEnabledPluginAsset(dataDir, c.req.param("id"), c.req.param("version"), asset);
+    if (!bytes) return c.json({ error: "enabled plugin asset not found" }, 404);
+    const extension = asset.split(".").pop()?.toLowerCase();
+    const contentType = extension === "html" ? "text/html; charset=utf-8"
+      : extension === "js" || extension === "mjs" ? "text/javascript; charset=utf-8"
+        : extension === "css" ? "text/css; charset=utf-8"
+          : extension === "json" ? "application/json; charset=utf-8"
+            : extension === "wasm" ? "application/wasm"
+              : "application/octet-stream";
+    c.header("Content-Type", contentType);
+    c.header("Cache-Control", "no-store");
+    c.header("X-Content-Type-Options", "nosniff");
+    if (extension === "html") c.header("Content-Security-Policy", "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'self'");
+    return c.body(bytes as unknown as ArrayBuffer);
   });
 
   // ---- Built-in tool toggles (disk-backed: bp_template/tool_toggles.json) ----
@@ -972,7 +896,13 @@ export function createApp(options: CreateAppOptions): Hono {
 
   function forward(
     route: keyof typeof RUNTIME_ROUTES,
-    opts: { idParam?: string; params?: Record<string, string>; withBody?: boolean; withQuery?: boolean; withRange?: boolean } = {},
+    opts: {
+      idParam?: string;
+      params?: Record<string, string>;
+      withBody?: boolean;
+      withQuery?: boolean;
+      withRange?: boolean;
+    } = {},
   ) {
     return async (c: import("hono").Context) => {
       const rc = await getClient(c);

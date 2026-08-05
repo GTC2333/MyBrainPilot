@@ -30,7 +30,6 @@ import { ONE_MB, MAX_BINARY_PREVIEW, formatBytes, formatModified, getPreviewKind
 import { FilePreviewView, PreviewSource } from "./FilePreviewView";
 import { PluginPreviewHost } from "./PluginPreviewHost";
 import { matchEnabledPreviewer, type EnabledPreviewer } from "./previewerRegistry";
-import { emitFileContext } from "../../contexts/fileContext";
 
 /** #305: in-flight persistent-library upload state for the progress row. */
 type DataUploadState = {
@@ -327,18 +326,6 @@ export function FileSidebar({ isOpen, onClose, onResize, onResizeEnd, onResizeSt
     },
     [currentSandbox, sandboxId, t],
   );
-
-  useEffect(() => {
-    const handleWorkspaceRestored = (event: Event) => {
-      const restoredSessionId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
-      if (!sandboxId || restoredSessionId !== sandboxId) return;
-      setSelectedContent(null);
-      setSelectedDownloadPaths(new Set());
-      void loadDirectory(WORKSPACE_ROOT_PATH);
-    };
-    window.addEventListener("brainpilot:workspace-restored", handleWorkspaceRestored);
-    return () => window.removeEventListener("brainpilot:workspace-restored", handleWorkspaceRestored);
-  }, [loadDirectory, sandboxId]);
 
   useEffect(() => {
     if (isOpen && currentSandbox?.status === "running") {
@@ -786,14 +773,6 @@ export function FileSidebar({ isOpen, onClose, onResize, onResizeEnd, onResizeSt
           </label>
           <button
             className="file-row__open"
-            draggable={!isFolder}
-            onDragStart={(event) => {
-              if (isFolder) return;
-              const detail = { path: node.path, name: node.name, size: node.size };
-              event.dataTransfer.effectAllowed = "copy";
-              event.dataTransfer.setData("application/x-brainpilot-file-context", JSON.stringify(detail));
-              event.dataTransfer.setData("text/plain", node.name);
-            }}
             onClick={() => {
               if (isFolder) {
                 void toggleFolder(node);
@@ -995,6 +974,7 @@ function FilePreviewPanel({
     if (
       !file ||
       !sandboxId ||
+      pluginPreviewer !== null ||
       (previewKind !== "image" && previewKind !== "pdf") ||
       file.size > MAX_BINARY_PREVIEW
     ) {
@@ -1029,7 +1009,7 @@ function FilePreviewPanel({
         URL.revokeObjectURL(objectUrl);
       }
     };
-  }, [file?.path, previewKind, sandboxId]);
+  }, [file?.path, pluginPreviewer, previewKind, sandboxId]);
 
   useEffect(() => {
     const handlePointerMove = (event: PointerEvent) => {
@@ -1148,31 +1128,19 @@ function FilePreviewPanel({
         </div>
       </dl>
 
-      <button
-        className="file-preview__context"
-        draggable
-        onDragStart={(event) => {
-          const detail = { path: file.path, name: file.name, size: file.size };
-          event.dataTransfer.effectAllowed = "copy";
-          event.dataTransfer.setData("application/x-brainpilot-file-context", JSON.stringify(detail));
-          event.dataTransfer.setData("text/plain", file.name);
-        }}
-        onClick={() => emitFileContext({ path: file.path, name: file.name, size: file.size })}
-        type="button"
-      >发送此文件给 Agent</button>
-
-      {pluginPreviewer && sandboxId && file.size <= MAX_BINARY_PREVIEW ? (
+      {pluginPreviewer && sandboxId ? (
         <PluginPreviewHost
           key={`${pluginPreviewer.pluginId}:${pluginPreviewer.pluginVersion}:${file.path}`}
           previewer={pluginPreviewer}
           sandboxId={sandboxId}
           path={file.path}
           name={file.name}
+          size={file.size}
         />
       ) : (
         <FilePreviewView
           name={file.name}
-          source={pluginPreviewer && file.size > MAX_BINARY_PREVIEW ? { kind: "tooLarge" } : previewSource}
+          source={previewSource}
           renderMarkdown={isMarkdown(file.name)}
           error={blobError}
           t={t}

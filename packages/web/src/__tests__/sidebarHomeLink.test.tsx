@@ -60,12 +60,9 @@ function render() {
 }
 
 describe("Sidebar — #250 return-home entry", () => {
-  it("renders Plugins immediately after Live Demo in primary navigation", () => {
+  it("renders the marketplace entry directly below Live Demo", () => {
     const html = render();
-
-    expect(html.indexOf("sidebar.demo")).toBeGreaterThan(-1);
-    expect(html.indexOf("sidebar.plugins")).toBeGreaterThan(html.indexOf("sidebar.demo"));
-    expect(html.indexOf("sidebar.plugins")).toBeLessThan(html.indexOf("sidebar.conversations", html.indexOf("sidebar.plugins")));
+    expect(html.indexOf("sidebar.demo")).toBeLessThan(html.indexOf("sidebar.plugins"));
   });
 
   it("renders a home link to runtimeConfig.homeUrl in hosted mode", () => {

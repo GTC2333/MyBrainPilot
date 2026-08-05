@@ -88,7 +88,6 @@ interface SessionContextValue {
    *  error — the composer uses this to restore the draft so input isn't lost. */
   sendPrompt: (content: string, opts?: { providerId?: string; modelId?: string; domainResources?: DomainResources }) => Promise<boolean>;
   interruptCurrent: () => Promise<void>;
-  /** Interrupt one isolated child without stopping its parent or sibling subagents. */
   interruptSubagent: (childId: string) => Promise<boolean>;
   interruptTool: (toolCallId: string) => Promise<void>;
   isInterrupting: boolean;
@@ -803,21 +802,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     [currentSession],
   );
 
-  const interruptSubagent = useCallback(
-    async (childId: string): Promise<boolean> => {
-      const sid = currentSession?.id;
-      if (!sid || !childId) return false;
-      try {
-        const { interrupted } = await api.sessions.interrupt(sid, childId);
-        if (!interrupted) setError(tg("ctx.session.interruptFailed"));
-        return interrupted;
-      } catch (err) {
-        setError(err instanceof Error ? err.message : tg("ctx.session.interruptFailed"));
-        return false;
-      }
-    },
-    [currentSession],
-  );
+  const interruptSubagent = useCallback(async (childId: string): Promise<boolean> => {
+    const sid = currentSession?.id;
+    if (!sid || !childId) return false;
+    try {
+      const { interrupted } = await api.sessions.interrupt(sid, childId);
+      if (!interrupted) setError(tg("ctx.session.interruptFailed"));
+      return interrupted;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : tg("ctx.session.interruptFailed"));
+      return false;
+    }
+  }, [currentSession]);
 
   const interruptTool = useCallback(async (toolCallId: string) => {
     const sid = currentSession?.id;
@@ -1128,8 +1124,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       }
       if (event.type === "CUSTOM" && event.name === "subagent_state") {
         const child = normalizeSessionState({
-          runState: { active: false, runId: null }, agents: [],
-          subagents: [event.value], lastActivityTs: "",
+          runState: { active: false, runId: null },
+          agents: [],
+          subagents: [event.value],
+          lastActivityTs: "",
         }).subagents?.[0];
         if (child) {
           setSubagents((current) => {

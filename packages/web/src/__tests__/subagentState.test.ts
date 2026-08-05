@@ -35,3 +35,4 @@ describe("subagent session state", () => {
     expect(normalizeSessionState({ runState: { active: false }, agents: [], lastActivityTs: "" }).subagents).toEqual([]);
   });
 });
+

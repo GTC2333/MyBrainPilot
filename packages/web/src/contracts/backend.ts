@@ -34,7 +34,6 @@ import type {
   TraceTimestamp,
   TraceGraph,
   TraceDependency,
-  TraceSemanticLink,
   TraceEpisode,
   TraceArtifactV2,
   TraceDeltaV2,
@@ -78,7 +77,6 @@ export type {
   TraceTimestamp,
   TraceGraph,
   TraceDependency,
-  TraceSemanticLink,
   TraceEpisode,
   TraceArtifactV2,
   TraceDeltaV2,
@@ -851,14 +849,22 @@ export function serializeProviderUpdate(data: ProviderUpdate): Record<string, un
 
 export function normalizeTraceNode(rawValue: unknown): TraceNode {
   const raw = asDict(rawValue);
-  const parents = Array.isArray(raw.parents)
-    ? raw.parents.map((parent) => {
+  // Materialized GET responses expose confirmed parents through `parents` for
+  // V1 consumers and the complete V2 review state through `causalParents`.
+  // Prefer the canonical collection when present so refresh does not discard
+  // candidate, uncertain, or rejected edges that live deltas can still show.
+  const canonicalParents = raw.causalParents ?? raw.causal_parents;
+  const parentValues = Array.isArray(canonicalParents) ? canonicalParents : raw.parents;
+  const parents = Array.isArray(parentValues)
+    ? parentValues.map((parent) => {
         const item = asDict(parent);
+        const canonicalId = stringValue(item.nodeId ?? item.node_id);
+        const conclusion = optionalString(item.conclusion);
         return {
-          id: stringValue(item.id),
-          relation: optionalString(item.relation),
-          explanation: optionalString(item.explanation),
-          edgeType: optionalString(item.edgeType ?? item.edge_type),
+          id: stringValue(item.id, canonicalId),
+          relation: optionalString(item.relation) ?? (canonicalId ? "depends_on" : undefined),
+          explanation: optionalString(item.explanation ?? item.reason),
+          edgeType: optionalString(item.edgeType ?? item.edge_type) ?? conclusion,
         };
       }).filter((parent) => parent.id)
     : [];
@@ -996,7 +1002,6 @@ export function normalizeSessionState(rawValue: unknown): SessionStateSnapshot {
   const subagentsRaw = Array.isArray(camelized.subagents) ? camelized.subagents : [];
   const subagents: SubagentStatus[] = subagentsRaw.map((entry) => {
     const child = asDict(entry);
-    const status = stringValue(child.status, "interrupted") as SubagentStatus["status"];
     return {
       id: stringValue(child.id),
       parentAgent: stringValue(child.parentAgent),
@@ -1004,7 +1009,7 @@ export function normalizeSessionState(rawValue: unknown): SessionStateSnapshot {
       profile: stringValue(child.profile),
       label: stringValue(child.label),
       task: stringValue(child.task),
-      status,
+      status: stringValue(child.status, "interrupted") as SubagentStatus["status"],
       startedAt: optionalString(child.startedAt),
       finishedAt: optionalString(child.finishedAt),
       durationMs: optionalNumber(child.durationMs),
@@ -1084,14 +1089,6 @@ export function normalizeTraceGraph(rawValue: unknown): TraceGraph {
             if (dependentId !== id || !prerequisiteId || edge.state === "rejected") return [];
             return [{ id: prerequisiteId, relation: "depends_on", explanation: edge.reason, edgeType: edge.state }];
           }),
-          ...(Array.isArray(raw.semanticLinks ?? raw.semantic_links) ? (raw.semanticLinks ?? raw.semantic_links) as unknown[] : []).flatMap((linkValue) => {
-            const link = asDict(linkValue);
-            const toId = stringValue(link.toId ?? link.to_id);
-            const fromId = stringValue(link.fromId ?? link.from_id);
-            if (toId !== id || !fromId) return [];
-            const type = stringValue(link.type, "legacy");
-            return [{ id: fromId, relation: type === "sequence_after" ? "follows" : type, explanation: link.reason, edgeType: "semantic" }];
-          }),
         ];
         return normalizeTraceNode({
           ...node,
@@ -1112,9 +1109,6 @@ export function normalizeTraceGraph(rawValue: unknown): TraceGraph {
   }
   const dependencies = Array.isArray(raw.dependencies)
     ? camelizeObject(raw.dependencies) as TraceDependency[]
-    : undefined;
-  const semanticLinks = Array.isArray(raw.semanticLinks ?? raw.semantic_links)
-    ? camelizeObject(raw.semanticLinks ?? raw.semantic_links) as TraceSemanticLink[]
     : undefined;
   const episodes = Array.isArray(raw.episodes)
     ? camelizeObject(raw.episodes) as TraceEpisode[]
@@ -1138,7 +1132,6 @@ export function normalizeTraceGraph(rawValue: unknown): TraceGraph {
       childIds: node.childIds.length ? node.childIds : Array.from(childIdsByParent.get(node.id) ?? []),
     })),
     ...(dependencies ? { dependencies } : {}),
-    ...(semanticLinks ? { semanticLinks } : {}),
     ...(episodes ? { episodes } : {}),
     ...(traceArtifacts ? { artifacts: traceArtifacts } : {}),
   };

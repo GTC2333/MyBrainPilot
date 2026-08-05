@@ -556,3 +556,4 @@ export class SubagentManager {
     return this.writeChain;
   }
 }
+

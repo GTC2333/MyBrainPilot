@@ -21,9 +21,6 @@ export function TraceCheckpointDetail({ node, sessionId, restoreDisabled, onRest
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<TraceRestorePreview | null>(null);
   const [causalPreview, setCausalPreview] = useState<TraceCausalRollbackPreview | null>(null);
-  const [recoveryId, setRecoveryId] = useState<string | null>(
-    typeof node.metadata?.recoveryCheckpointId === "string" ? node.metadata.recoveryCheckpointId : null,
-  );
 
   useEffect(() => {
     setSelectedId(embedded.at(-1)?.id ?? null);
@@ -32,7 +29,6 @@ export function TraceCheckpointDetail({ node, sessionId, restoreDisabled, onRest
     setPreview(null);
     setCausalPreview(null);
     setError(null);
-    setRecoveryId(typeof node.metadata?.recoveryCheckpointId === "string" ? node.metadata.recoveryCheckpointId : null);
     if (!sessionId || embedded.length === 0) {
       setDetails([]);
       return;
@@ -52,10 +48,8 @@ export function TraceCheckpointDetail({ node, sessionId, restoreDisabled, onRest
   );
   const selectedDetail = details.find((item) => item.checkpoint.id === selectedRef?.id);
 
-  // A causal rollback belongs to the graph node, not to the node's own
-  // checkpoint. A branch point may have no snapshot while its descendants do,
-  // and rollback audit nodes need to expose their recovery checkpoint.
-  if (embedded.length === 0 && !sessionId && !recoveryId) return null;
+  // A branch point can trigger causal rollback even without its own snapshot.
+  if (embedded.length === 0 && !sessionId) return null;
 
   const loadDiff = async (path: string) => {
     if (!sessionId || !selectedRef) return;
@@ -89,8 +83,7 @@ export function TraceCheckpointDetail({ node, sessionId, restoreDisabled, onRest
     setLoading(true);
     setError(null);
     try {
-      const result = await api.sessions.restoreTraceCheckpoint(sessionId, value.checkpointId, value.stateToken);
-      setRecoveryId(result.recoveryCheckpointId);
+      await api.sessions.restoreTraceCheckpoint(sessionId, value.checkpointId, value.stateToken);
       setPreview(null);
       window.dispatchEvent(new CustomEvent("brainpilot:workspace-restored", { detail: { sessionId } }));
       await onRestored?.();
@@ -120,31 +113,13 @@ export function TraceCheckpointDetail({ node, sessionId, restoreDisabled, onRest
     setLoading(true);
     setError(null);
     try {
-      const result = await api.sessions.rollbackTraceNode(sessionId, node.id, value.stateToken);
-      setRecoveryId(result.recoveryCheckpointId);
+      await api.sessions.rollbackTraceNode(sessionId, node.id, value.stateToken);
       setCausalPreview(null);
       window.dispatchEvent(new CustomEvent("brainpilot:workspace-restored", { detail: { sessionId } }));
       await onRestored?.();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
       setCausalPreview(null);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const undo = async () => {
-    if (!sessionId || !recoveryId) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const value = await api.sessions.getTraceRestorePreview(sessionId, recoveryId);
-      const result = await api.sessions.restoreTraceCheckpoint(sessionId, recoveryId, value.stateToken);
-      setRecoveryId(result.recoveryCheckpointId);
-      window.dispatchEvent(new CustomEvent("brainpilot:workspace-restored", { detail: { sessionId } }));
-      await onRestored?.();
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
       setLoading(false);
     }
@@ -202,13 +177,12 @@ export function TraceCheckpointDetail({ node, sessionId, restoreDisabled, onRest
       {selectedPath && diff ? <pre className="trace-checkpoint__diff"><FileDiff size={13} />{diff}</pre> : null}
       {sessionId ? (
         <div className="trace-checkpoint__actions">
-          {!recoveryId ? <button type="button" disabled={loading || restoreDisabled} onClick={() => void beginCausalRollback()}>
+          <button type="button" disabled={loading || restoreDisabled} onClick={() => void beginCausalRollback()}>
             <RotateCcw size={13} /> {t("trace.checkpoint.causalRollback")}
-          </button> : null}
+          </button>
           {selectedRef?.commitId ? <button type="button" disabled={loading || restoreDisabled} onClick={() => void beginRestore(selectedRef.id)}>
             {t("trace.checkpoint.restoreSnapshot")}
           </button> : null}
-          {recoveryId ? <button type="button" disabled={loading || restoreDisabled} onClick={() => void undo()}>{t("trace.checkpoint.undo")}</button> : null}
         </div>
       ) : null}
       {restoreDisabled ? <small>{t("trace.checkpoint.activeBlocked")}</small> : null}

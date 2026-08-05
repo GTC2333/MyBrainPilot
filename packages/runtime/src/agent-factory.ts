@@ -18,7 +18,6 @@ import type { AgentSessionFactory, IAgentSession, PiAgentEvent, PromptOptions, S
 import { MockAgentSession } from "./mock-agent.js";
 import { resolveGatewayModel, resolveSessionModel, type PiProviderSdk } from "./pi-provider.js";
 import { makeTraceReminderExt } from "./extensions/trace-reminder.js";
-import { makeGotViewExt } from "./extensions/got-view.js";
 import { makeAgentStatusExt } from "./extensions/agent-status.js";
 import { makeTaskContextExt } from "./extensions/task-context.js";
 import { makeRouterSkillGuardExt } from "./extensions/router-skill-guard.js";
@@ -126,15 +125,6 @@ export const realAgentFactory: AgentSessionFactory = async (params) => {
       onUnreplied: params.onUnreplied ?? (() => {}),
       hasPendingTasks: params.hasPendingTasks,
       claimTaskReminder: params.claimTaskReminder,
-    }));
-  }
-  // Register before the volatile status extension. The status extension keeps
-  // a got_view tail in place while it refreshes its own live coordination hint.
-  if (params.getGotView) {
-    extensionFactories.push(makeGotViewExt({
-      getGraph: params.getGotView,
-      maxTokens: params.gotViewMaxTokens,
-      onInjected: params.onGotViewInjected,
     }));
   }
   if (params.renderAgentStatus) {

@@ -231,7 +231,6 @@ export function AgentNetwork({
   const t = useT();
   const { currentSession, subagents, interruptSubagent } = useSessions();
   const [stoppingSubagents, setStoppingSubagents] = useState<Set<string>>(() => new Set());
-
   const stopSubagent = async (childId: string) => {
     setStoppingSubagents((current) => new Set(current).add(childId));
     try {
@@ -533,7 +532,6 @@ export function AgentNetwork({
                       className="agent-network__subagent-stop"
                       disabled={stoppingSubagents.has(child.id)}
                       onClick={() => void stopSubagent(child.id)}
-                      aria-label={t("network.subagents.stop")}
                     >
                       <X size={13} aria-hidden="true" />
                       {stoppingSubagents.has(child.id) ? t("network.subagents.stopping") : t("network.subagents.stop")}

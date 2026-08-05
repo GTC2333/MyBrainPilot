@@ -14,7 +14,6 @@ export function AuditReportsPanel({
   t: (key: string, vars?: TranslateVars) => string;
 }) {
   const [reports, setReports] = useState<AuditReport[]>([]);
-  const [sharing, setSharing] = useState<string>();
 
   useEffect(() => {
     if (!sessionId) {
@@ -47,21 +46,6 @@ export function AuditReportsPanel({
               <summary>{t("trace.audit.view")}</summary>
               <pre>{report.report}</pre>
             </details>
-            <button
-              type="button"
-              disabled={Boolean(report.sharedWithPiAt) || sharing === report.id}
-              onClick={async () => {
-                setSharing(report.id);
-                try {
-                  const updated = await api.sessions.shareAuditReportWithPi(sessionId, report.id);
-                  setReports((current) => current.map((item) => item.id === updated.id ? updated : item));
-                } finally {
-                  setSharing(undefined);
-                }
-              }}
-            >
-              {report.sharedWithPiAt ? t("trace.audit.shared") : t("trace.audit.share")}
-            </button>
           </article>
         ))}
       </div>

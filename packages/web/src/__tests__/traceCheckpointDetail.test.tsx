@@ -51,10 +51,10 @@ describe("TraceCheckpointDetail", () => {
     expect(html).not.toContain("trace.checkpoint.restoreSnapshot");
   });
 
-  it("offers undo on a rollback audit node without a normal checkpoint", () => {
+  it("never exposes Undo, including for legacy recovery metadata", () => {
     const audit = { ...node(), checkpoints: [], metadata: { recoveryCheckpointId: "recovery_1" } };
     const html = renderToStaticMarkup(<TraceCheckpointDetail node={audit} sessionId="s1" t={t} />);
-    expect(html).toContain("trace.checkpoint.undo");
-    expect(html).not.toContain("trace.checkpoint.causalRollback");
+    expect(html).not.toContain("trace.checkpoint.undo");
+    expect(html).toContain("trace.checkpoint.causalRollback");
   });
 });

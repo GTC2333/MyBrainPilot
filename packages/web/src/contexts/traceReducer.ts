@@ -54,7 +54,6 @@ export function reduceTraceForEvent(
 
   return { ...base, nodes: withChildIds(nextNodes) };
 }
-
 /** Recompute every node's `childIds` from the parent links across the set. */
 function withChildIds(nodes: TraceNode[]): TraceNode[] {
   const childrenByParent = new Map<string, Set<string>>();

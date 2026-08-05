@@ -50,51 +50,22 @@ export { RuntimeClient, buildPath } from "./runtime-client.js";
 export type { RuntimeClientOptions, ForwardOptions } from "./runtime-client.js";
 
 export {
-  PLUGIN_API_VERSION,
-  parsePluginManifest,
+  installPlugin,
+  listEnabledPreviewers,
+  listInstalledPlugins,
   listMarketplace,
   listMarketplaceSourceStatuses,
-  loadMarketplaceSources,
-  listInstalledPlugins,
-  isFileContextBridgeEnabled,
-  listEnabledPreviewers,
-  listEnabledPluginApps,
   listPluginUpdates,
+  loadMarketplaceSources,
+  pluginsDir,
   preflightPluginCompatibility,
-  readEnabledPluginUi,
   readEnabledPluginAsset,
-  installPlugin,
-  updatePlugin,
   rollbackPlugin,
   setPluginEnabled,
   uninstallPlugin,
+  updatePlugin,
 } from "./plugins.js";
-export type {
-  PluginKind,
-  PluginPermission,
-  PluginManifest,
-  PluginPreviewerContribution,
-  MarketplaceEntry,
-  MarketplaceSourceStatus,
-  MarketplaceRelease,
-  InstalledPlugin,
-  PluginUpdateStatus,
-  PluginCompatibility,
-  EnabledPreviewer,
-  EnabledPluginApp,
-} from "./plugins.js";
-
-export {
-  listPluginServiceConnections,
-  configurePluginService,
-  setLiteratureSubscription,
-  connectPluginService,
-  setPluginServiceEnabled,
-  queryKnowledgeService,
-  removePluginServiceConnections,
-  searchLiteratureService,
-} from "./plugin-services.js";
-export type { PluginServiceConnection, PluginServiceKind, PluginServiceStatus } from "./plugin-services.js";
+export type { MarketplaceSourceStatus } from "./plugins.js";
 
 export {
   resolveProvider,

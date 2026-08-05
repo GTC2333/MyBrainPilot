@@ -5,7 +5,7 @@ import type { McpByokStatus, McpServerEntry, ProviderProfile, ProviderApi } from
 import { useAuth } from "../../contexts/AuthContext";
 import { usePreferences } from "../../contexts/PreferencesContext";
 import { useT } from "../../i18n/useT";
-import { api } from "../../utils/api";
+import { api, type InstalledPluginApiEntry } from "../../utils/api";
 import { runtimeConfig } from "../../config";
 import { EXAMPLE_MODEL } from "@brainpilot/protocol";
 import { CustomSelect } from "../primitives/CustomSelect";
@@ -84,9 +84,6 @@ const DEFAULT_MCP_FORM = {
   url: "",
 };
 
-type EnabledPluginApp = { type: "knowledge-base" | "ui-panel" | "literature-provider" | "workflow"; pluginId: string; pluginVersion: string; displayName: string; contribution: { id: string; title: string; entry: string } };
-type PluginServiceConnection = Awaited<ReturnType<typeof api.plugins.services>>[number];
-
 const colorOptions = ["#111111", "#16a34a", "#2563eb", "#7c3aed", "#f59e0b", "#d92d20", "#64748b"];
 const PROVIDER_UPDATED_EVENT = "provider-profiles-updated";
 
@@ -104,11 +101,7 @@ export function SettingsDialog({ isOpen, onClose, initialTab }: SettingsDialogPr
   const [activeTab, setActiveTab] = useState<SettingsTab>(tabs[0].id);
   const [providers, setProviders] = useState<ProviderProfile[]>([]);
   const [mcpServers, setMcpServers] = useState<McpServerEntry[]>([]);
-  const [installedPlugins, setInstalledPlugins] = useState<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; engines?: { brainpilot?: string }; contributes?: { knowledgeBases?: Array<{ id: string; title: string }>; literatureProviders?: Array<{ id: string; title: string }> } }; publisher: string; verified: boolean; enabled: boolean; activeVersion: string; compatibility: { brainpilotVersion: string; requiredRange?: string; declared: boolean; compatible: boolean } }>>([]);
-  const [enabledPluginApps, setEnabledPluginApps] = useState<EnabledPluginApp[]>([]);
-  const [pluginServices, setPluginServices] = useState<PluginServiceConnection[]>([]);
-  const [serviceUrls, setServiceUrls] = useState<Record<string, string>>({});
-  const [openPluginApp, setOpenPluginApp] = useState<EnabledPluginApp | null>(null);
+  const [installedPlugins, setInstalledPlugins] = useState<InstalledPluginApiEntry[]>([]);
   // #377: preset BYOK. `null` = this deployment has no `/api/mcp-servers/byok`
   // (self-hosted) → presets behave exactly as before, no BYOK cards. An array
   // (possibly empty) = hosted deployment; each row tells us whether the user
@@ -150,22 +143,17 @@ export function SettingsDialog({ isOpen, onClose, initialTab }: SettingsDialogPr
     setIsLoading(true);
     setError(null);
     try {
-      const [nextProviders, nextMcpServers, healthProfiles, nextInstalledPlugins, nextEnabledApps, nextPluginServices, nextByok] = await Promise.all([
+      const [nextProviders, nextMcpServers, healthProfiles, nextInstalledPlugins, nextByok] = await Promise.all([
         api.providers.list(),
         api.mcpServers.list(),
         api.providers.health().catch(() => [] as ProviderProfile[]),
         api.plugins.installed(),
-        api.plugins.enabledApps(),
-        api.plugins.services(),
+        // Probe never rejects — it resolves to null when unsupported (#377).
         api.mcpByok.support(),
       ]);
       setProviders(mergeHealth(nextProviders, healthProfiles));
       setMcpServers(nextMcpServers);
       setInstalledPlugins(nextInstalledPlugins);
-      setEnabledPluginApps(nextEnabledApps);
-      setPluginServices(nextPluginServices);
-      setServiceUrls((current) => ({ ...Object.fromEntries(nextPluginServices.map((service) => [`${service.pluginId}:${service.contributionId}`, service.baseUrl])), ...current }));
-      if (openPluginApp && !nextEnabledApps.some((app) => app.pluginId === openPluginApp.pluginId && app.contribution.id === openPluginApp.contribution.id)) setOpenPluginApp(null);
       setMcpByokStatus(nextByok);
     } catch (err) {
       setError(err instanceof Error ? err.message : t("settings.loadFailed"));
@@ -783,38 +771,33 @@ export function SettingsDialog({ isOpen, onClose, initialTab }: SettingsDialogPr
 
             {activeTab === "plugins" ? (
               <section className="settings-section">
-                <div className="settings-section__header"><div><h3>{t("settings.plugins.title")}</h3><p>{t("settings.plugins.description")}</p></div></div>
-                {installedPlugins.length === 0 ? <div className="settings-empty"><Package size={22} /><strong>{t("settings.plugins.empty")}</strong><p>{t("settings.plugins.emptyHint")}</p></div> : (
-                  <div className="settings-list">{installedPlugins.map((plugin) => {
-                    const app = enabledPluginApps.find((candidate) => candidate.pluginId === plugin.manifest.id);
-                    const serviceContributions = [
-                      ...(plugin.manifest.contributes?.knowledgeBases ?? []).map((contribution) => ({ ...contribution, kind: "knowledge" as const })),
-                      ...(plugin.manifest.contributes?.literatureProviders ?? []).map((contribution) => ({ ...contribution, kind: "literature" as const })),
-                    ];
-                    return <article className="settings-list-item" key={plugin.manifest.id}>
-                      <div><strong>{plugin.manifest.displayName}{plugin.verified ? ` · ${t("marketplace.verified")}` : ""}{!plugin.compatibility.compatible ? ` · ${t("marketplace.incompatible")}` : ""}</strong><span>{plugin.manifest.description} · {plugin.publisher} · v{plugin.activeVersion}</span><small>{plugin.compatibility.declared ? t("marketplace.requiresBrainPilot", { range: plugin.compatibility.requiredRange! }) : t("marketplace.compatibilityUndeclared")} · {t("marketplace.currentBrainPilot")} {plugin.compatibility.brainpilotVersion}</small>
-                        {serviceContributions.map((contribution) => {
-                          const serviceKey = `${plugin.manifest.id}:${contribution.id}`;
-                          const connection = pluginServices.find((service) => service.pluginId === plugin.manifest.id && service.contributionId === contribution.id);
-                          const act = (operation: Promise<unknown>) => void operation.then(loadSettings).catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)));
-                          return <div className="plugin-service-settings" key={serviceKey}>
-                            <strong>{contribution.title} · {t(contribution.kind === "literature" ? "settings.plugins.literatureService" : "settings.plugins.knowledgeService")}</strong>
-                            <input aria-label={`${contribution.title} URL`} onChange={(event) => setServiceUrls((current) => ({ ...current, [serviceKey]: event.target.value }))} placeholder="https://service.example/api" type="url" value={serviceUrls[serviceKey] ?? connection?.baseUrl ?? ""} />
-                            <div className="settings-list-item__actions">
-                              <button onClick={() => act(api.plugins.configureService(plugin.manifest.id, contribution.id, serviceUrls[serviceKey] ?? connection?.baseUrl ?? ""))} type="button">{t("settings.plugins.configure")}</button>
-                              {contribution.kind === "literature" && connection ? <button onClick={() => act(api.plugins.subscribeService(plugin.manifest.id, contribution.id, connection.subscription === "unsubscribed"))} type="button">{t(connection.subscription === "unsubscribed" ? "settings.plugins.subscribe" : "settings.plugins.unsubscribe")}</button> : null}
-                              {connection ? <button onClick={() => act(api.plugins.connectService(plugin.manifest.id, contribution.id))} type="button">{t("settings.plugins.connect")}</button> : null}
-                              {connection?.status === "connected" ? <button onClick={() => act(api.plugins.setServiceEnabled(plugin.manifest.id, contribution.id, !connection.enabled))} type="button">{t(connection.enabled ? "marketplace.disable" : "marketplace.enable")}</button> : null}
-                            </div>
-                            {connection ? <small>{connection.status}{connection.subscription ? ` · ${connection.subscription}` : ""}{connection.error ? ` · ${connection.error}` : ""}</small> : null}
-                          </div>;
-                        })}
-                      </div>
-                      <div className="settings-list-item__actions">{app ? <button onClick={() => setOpenPluginApp(app)} type="button">{t("marketplace.open")}</button> : null}<button disabled={!plugin.compatibility.compatible && !plugin.enabled} onClick={() => void api.plugins.setEnabled(plugin.manifest.id, !plugin.enabled).then(loadSettings).catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)))} type="button">{t(plugin.enabled ? "marketplace.disable" : "marketplace.enable")}</button></div>
-                    </article>;
-                  })}</div>
+                <div className="settings-section__header">
+                  <div><h3>{t("settings.plugins.title")}</h3><p>{t("settings.plugins.description")}</p></div>
+                </div>
+                {installedPlugins.length === 0 ? (
+                  <div className="settings-empty"><Package size={22} /><strong>{t("settings.plugins.empty")}</strong><p>{t("settings.plugins.emptyHint")}</p></div>
+                ) : (
+                  <div className="settings-list">
+                    {installedPlugins.map((plugin) => (
+                      <article className="settings-list-item" key={plugin.manifest.id}>
+                        <div>
+                          <strong>{plugin.manifest.displayName}{plugin.verified ? ` · ${t("marketplace.verified")}` : ""}{!plugin.compatibility.compatible ? ` · ${t("marketplace.incompatible")}` : ""}</strong>
+                          <span>{plugin.manifest.description} · {plugin.publisher} · v{plugin.activeVersion}</span>
+                          <small>{plugin.compatibility.declared ? t("marketplace.requiresBrainPilot", { range: plugin.compatibility.requiredRange ?? "?" }) : t("marketplace.compatibilityUndeclared")}</small>
+                        </div>
+                        <div className="settings-list-item__actions">
+                          <button
+                            disabled={!plugin.compatibility.compatible && !plugin.enabled}
+                            onClick={() => void api.plugins.setEnabled(plugin.manifest.id, !plugin.enabled).then(loadSettings).catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)))}
+                            type="button"
+                          >
+                            {t(plugin.enabled ? "marketplace.disable" : "marketplace.enable")}
+                          </button>
+                        </div>
+                      </article>
+                    ))}
+                  </div>
                 )}
-                {openPluginApp ? <div className="plugin-app-preview"><div className="plugin-app-preview__header"><strong>{openPluginApp.contribution.title}</strong><button onClick={() => setOpenPluginApp(null)} type="button"><X size={14} /> {t("marketplace.close")}</button></div><iframe sandbox="allow-scripts" src={api.plugins.previewAssetUrl(openPluginApp.pluginId, openPluginApp.pluginVersion, openPluginApp.contribution.entry)} title={openPluginApp.contribution.title} /></div> : null}
               </section>
             ) : null}
 

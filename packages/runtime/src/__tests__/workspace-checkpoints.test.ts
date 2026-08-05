@@ -18,7 +18,6 @@ async function fixture() {
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
-
 describe("WorkspaceCheckpointStore", () => {
   it("captures ordered commits, honours gitignore, and returns per-file diffs", async () => {
     const { workspace, store } = await fixture();
@@ -47,8 +46,8 @@ describe("WorkspaceCheckpointStore", () => {
     expect(detail?.skipped.some((item) => item.path === "ignored.txt" && item.reason === "ignored")).toBe(true);
   });
 
-  it("restores managed files and can restore the generated recovery checkpoint", async () => {
-    const { workspace, store } = await fixture();
+  it("restores managed files and makes the restored tree the next checkpoint baseline", async () => {
+    const { workspace, state, store } = await fixture();
     await writeFile(join(workspace, ".gitignore"), "keep.local\n", "utf8");
     await writeFile(join(workspace, "tracked.txt"), "old\n", "utf8");
     await writeFile(join(workspace, "keep.local"), "untouched\n", "utf8");
@@ -61,15 +60,24 @@ describe("WorkspaceCheckpointStore", () => {
 
     const preview = await store.preview(old.id);
     expect(preview?.files.some((item) => item.path === "later.txt" && item.status === "deleted")).toBe(true);
-    const restored = await store.restore(old.id, preview!.stateToken);
+    let committed = 0;
+    await store.restore(old.id, preview!.stateToken, async () => {
+      expect(await readFile(join(workspace, "tracked.txt"), "utf8")).toBe("old\n");
+      committed++;
+    });
+    expect(committed).toBe(1);
     expect(await readFile(join(workspace, "tracked.txt"), "utf8")).toBe("old\n");
     await expect(readFile(join(workspace, "later.txt"), "utf8")).rejects.toThrow();
     expect(await readFile(join(workspace, "keep.local"), "utf8")).toBe("untouched\n");
 
-    const undoPreview = await store.preview(restored.recoveryCheckpointId);
-    await store.restore(restored.recoveryCheckpointId, undoPreview!.stateToken);
-    expect(await readFile(join(workspace, "tracked.txt"), "utf8")).toBe("new\n");
-    expect(await readFile(join(workspace, "later.txt"), "utf8")).toBe("later\n");
+    await writeFile(join(workspace, "after-restore.txt"), "after\n", "utf8");
+    const next = await store.capture("writer");
+    expect(next.stats).toMatchObject({ files: 1, added: 1, modified: 0, deleted: 0 });
+    const index = JSON.parse(await readFile(join(state, "workspace-checkpoints.json"), "utf8")) as {
+      checkpoints: Record<string, { kind: string }>;
+    };
+    expect(next.baseCheckpointId).toBeTruthy();
+    expect(index.checkpoints[next.baseCheckpointId!]?.kind).toBe("baseline");
   });
 
   it("rejects a restore when the workspace changed after preview", async () => {
@@ -79,7 +87,47 @@ describe("WorkspaceCheckpointStore", () => {
     await writeFile(join(workspace, "a.txt"), "b\n", "utf8");
     const preview = await store.preview(target.id);
     await writeFile(join(workspace, "a.txt"), "c\n", "utf8");
-    await expect(store.restore(target.id, preview!.stateToken)).rejects.toMatchObject({ code: "STALE_WORKSPACE" });
+    let prepared = false;
+    await expect(store.restore(target.id, preview!.stateToken, async () => { prepared = true; })).rejects.toMatchObject({ code: "STALE_WORKSPACE" });
+    expect(prepared).toBe(false);
+  });
+
+  it("does not commit caller state when the target Git tree cannot materialize", async () => {
+    const { workspace, state, store } = await fixture();
+    await writeFile(join(workspace, "value.txt"), "old\n", "utf8");
+    const target = await store.capture("principal");
+    await writeFile(join(workspace, "value.txt"), "current\n", "utf8");
+    await store.capture("principal");
+    const preview = await store.preview(target.id);
+    const index = JSON.parse(await readFile(join(state, "workspace-checkpoints.json"), "utf8")) as {
+      checkpoints: Record<string, { treeId: string }>;
+    };
+    const treeId = index.checkpoints[target.id]!.treeId;
+    await rm(join(state, "workspace-checkpoints.git", "objects", treeId.slice(0, 2), treeId.slice(2)), { force: true });
+
+    let committed = false;
+    await expect(store.restore(target.id, preview!.stateToken, async () => { committed = true; })).rejects.toThrow();
+    expect(committed).toBe(false);
+    expect(await readFile(join(workspace, "value.txt"), "utf8")).toBe("current\n");
+  });
+
+  it("restores the original workspace when the final commit callback fails", async () => {
+    const { workspace, store } = await fixture();
+    await writeFile(join(workspace, "value.txt"), "old\n", "utf8");
+    const target = await store.capture("principal");
+    await writeFile(join(workspace, "value.txt"), "current\n", "utf8");
+    await store.capture("principal");
+    const preview = await store.preview(target.id);
+
+    await expect(store.restore(target.id, preview!.stateToken, async () => {
+      expect(await readFile(join(workspace, "value.txt"), "utf8")).toBe("old\n");
+      throw new Error("ledger commit failed");
+    })).rejects.toThrow("ledger commit failed");
+    expect(await readFile(join(workspace, "value.txt"), "utf8")).toBe("current\n");
+
+    await writeFile(join(workspace, "after-failure.txt"), "after\n", "utf8");
+    const next = await store.capture("writer");
+    expect(next.stats).toMatchObject({ files: 1, added: 1, modified: 0, deleted: 0 });
   });
 
   it("marks oversized and binary files correctly and reloads its index after restart", async () => {
@@ -109,10 +157,17 @@ describe("WorkspaceCheckpointStore", () => {
     const { workspace, state } = await fixture();
     await writeFile(join(workspace, "value.txt"), "one\n", "utf8");
     const store = new WorkspaceCheckpointStore("s1", workspace, state, { maxRepositoryBytes: 1024 });
-    expect((await store.capture("principal")).status).toBe("ready");
+    const first = await store.capture("principal");
+    expect(first.status).toBe("ready");
     const blocked = await store.capture("principal");
     expect(blocked.status).toBe("failed");
     expect(blocked.error).toContain("repository quota exceeded");
+
+    // A full history quota must never prevent restoring an existing point.
+    await writeFile(join(workspace, "value.txt"), "two\n", "utf8");
+    const preview = await store.preview(first.id);
+    await store.restore(first.id, preview!.stateToken);
+    expect(await readFile(join(workspace, "value.txt"), "utf8")).toBe("one\n");
   });
 
   it("migrates a V1 index without retaining duplicated file lists", async () => {
@@ -175,11 +230,13 @@ describe("WorkspaceCheckpointStore", () => {
       expect.objectContaining({ path: "b.txt", status: "deleted" }),
       expect.objectContaining({ path: "shared.txt", status: "modified" }),
     ]));
-    const result = await store.restoreCausal([a2.id, b.id], preview.stateToken);
-    expect(result.recoveryCheckpointId).toBeTruthy();
+    await store.restoreCausal([a2.id, b.id], preview.stateToken);
     expect(await readFile(join(workspace, "shared.txt"), "utf8")).toBe("A\n");
     await expect(readFile(join(workspace, "a2.txt"), "utf8")).rejects.toThrow();
     await expect(readFile(join(workspace, "b.txt"), "utf8")).rejects.toThrow();
+    await writeFile(join(workspace, "after.txt"), "after\n", "utf8");
+    const next = await store.capture("writer");
+    expect(next.stats).toMatchObject({ files: 1, added: 1, modified: 0, deleted: 0 });
   });
 
   it("reports a conflict instead of overwriting a later independent edit", async () => {
@@ -195,7 +252,9 @@ describe("WorkspaceCheckpointStore", () => {
     expect(preview.conflicts).toEqual([
       expect.objectContaining({ path: "shared.txt", checkpointIds: [branchA.id] }),
     ]);
-    await expect(store.restoreCausal([branchA.id], preview.stateToken)).rejects.toMatchObject({ code: "CAUSAL_CONFLICT" });
+    let prepared = false;
+    await expect(store.restoreCausal([branchA.id], preview.stateToken, async () => { prepared = true; })).rejects.toMatchObject({ code: "CAUSAL_CONFLICT" });
+    expect(prepared).toBe(false);
     expect(await readFile(join(workspace, "shared.txt"), "utf8")).toBe("independent-current\n");
   });
 });

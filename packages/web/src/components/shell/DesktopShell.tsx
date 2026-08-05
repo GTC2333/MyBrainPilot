@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Bot, FolderOpen, GitBranch, MessageSquare, RefreshCw } from "lucide-react";
 import { useAuth } from "../../contexts/AuthContext";
 import { useSandbox } from "../../contexts/SandboxContext";
@@ -7,7 +7,6 @@ import { useT } from "../../i18n/useT";
 import { runtimeConfig } from "../../config";
 import { PromptComposer } from "../chat/PromptComposer";
 import { DemoView } from "../demo/DemoView";
-import { PluginMarketplace } from "../plugins/PluginMarketplace";
 import { FileSidebar } from "../files/FileSidebar";
 import { IconButton } from "../primitives/IconButton";
 import { SearchDialog } from "../search/SearchDialog";
@@ -19,6 +18,8 @@ import { Sidebar } from "../sidebar/Sidebar";
 import { DiskQuotaWarningDialog } from "../quota/DiskQuotaWarningDialog";
 import { DiskQuotaCriticalDialog } from "../quota/DiskQuotaCriticalDialog";
 import { DEFAULT_SIDEBAR_WIDTH, resolveResize } from "./sidebarResize";
+
+const PluginMarketplace = lazy(() => import("../plugins/PluginMarketplace").then((module) => ({ default: module.PluginMarketplace })));
 
 export function DesktopShell() {
   const { isAuthReady } = useAuth();
@@ -171,7 +172,9 @@ export function DesktopShell() {
       {activePage === "demo" ? (
         <DemoView resetSignal={demoResetSignal} />
       ) : activePage === "plugins" ? (
-        <PluginMarketplace />
+        <Suspense fallback={<main className="plugin-market"><div className="plugin-market__empty"><strong>{t("marketplace.loading")}</strong></div></main>}>
+          <PluginMarketplace />
+        </Suspense>
       ) : (
       <main
         className={`workspace ${isFilesOpen ? "workspace--files-open" : ""} ${

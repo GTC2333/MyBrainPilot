@@ -84,8 +84,8 @@ export function createServer(opts: SessionManagerOptions & { manager?: SessionMa
   app.get("/sessions/:id/trace/changes", async (c) => {
     const id = c.req.param("id");
     await manager.ensureLoaded(id);
-    const rawLimit = Number(c.req.query("limit") ?? 200);
-    const changes = manager.getTraceChanges(id, Number.isFinite(rawLimit) ? rawLimit : 200);
+    const limit = Number(c.req.query("limit") ?? 200);
+    const changes = manager.getTraceChanges(id, Number.isFinite(limit) ? limit : 200);
     return changes ? c.json({ changes }) : c.json({ error: "not found" }, 404);
   });
 
@@ -96,33 +96,20 @@ export function createServer(opts: SessionManagerOptions & { manager?: SessionMa
     return reports ? c.json({ reports }) : c.json({ error: "not found" }, 404);
   });
 
-  app.post("/sessions/:id/audits/:auditId/share-with-pi", async (c) => {
-    const id = c.req.param("id");
-    await manager.ensureLoaded(id);
-    const report = await manager.shareAuditReportWithPi(id, c.req.param("auditId"));
-    return report ? c.json(report) : c.json({ error: "audit report not found" }, 404);
-  });
-
   app.post("/sessions/:id/trace/dependencies/:dependencyId/decision", async (c) => {
     const id = c.req.param("id");
     await manager.ensureLoaded(id);
-    if (!manager.getSession(id)) return c.json({ error: "not found" }, 404);
     const parsed = TraceDependencyDecisionRequestSchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: "decision must be accept or reject" }, 400);
-    const dependency = manager.decideTraceDependency(
-      id,
-      c.req.param("dependencyId"),
-      parsed.data.decision,
-      parsed.data.reason,
-    );
+    const dependency = manager.decideTraceDependency(id, c.req.param("dependencyId"), parsed.data.decision, parsed.data.reason);
     return dependency ? c.json(dependency) : c.json({ error: "dependency not found" }, 404);
   });
 
   app.get("/sessions/:id/trace/nodes/:nodeId/checkpoints", async (c) => {
     const id = c.req.param("id");
     await manager.ensureLoaded(id);
-    const details = await manager.getTraceNodeCheckpoints(id, c.req.param("nodeId"));
-    return details ? c.json({ checkpoints: details }) : c.json({ error: "not found" }, 404);
+    const checkpoints = await manager.getTraceNodeCheckpoints(id, c.req.param("nodeId"));
+    return checkpoints ? c.json({ checkpoints }) : c.json({ error: "not found" }, 404);
   });
 
   app.get("/sessions/:id/trace/nodes/:nodeId/rollback-preview", async (c) => {
@@ -131,9 +118,7 @@ export function createServer(opts: SessionManagerOptions & { manager?: SessionMa
     try {
       const preview = await manager.getTraceCausalRollbackPreview(id, c.req.param("nodeId"));
       return preview ? c.json(preview) : c.json({ error: "not found" }, 404);
-    } catch (error) {
-      return c.json({ error: (error as Error).message }, 400);
-    }
+    } catch (error) { return c.json({ error: (error as Error).message }, 400); }
   });
 
   app.post("/sessions/:id/trace/nodes/:nodeId/rollback", async (c) => {
@@ -152,16 +137,14 @@ export function createServer(opts: SessionManagerOptions & { manager?: SessionMa
   });
 
   app.get("/sessions/:id/trace/checkpoints/:checkpointId/diff", async (c) => {
-    const id = c.req.param("id");
     const path = c.req.query("path");
     if (!path) return c.json({ error: "path required" }, 400);
+    const id = c.req.param("id");
     await manager.ensureLoaded(id);
     try {
       const diff = await manager.getTraceCheckpointDiff(id, c.req.param("checkpointId"), path);
       return diff === undefined ? c.json({ error: "not found" }, 404) : c.json({ diff });
-    } catch (error) {
-      return c.json({ error: (error as Error).message }, 400);
-    }
+    } catch (error) { return c.json({ error: (error as Error).message }, 400); }
   });
 
   app.get("/sessions/:id/trace/checkpoints/:checkpointId/restore-preview", async (c) => {
@@ -170,18 +153,16 @@ export function createServer(opts: SessionManagerOptions & { manager?: SessionMa
     try {
       const preview = await manager.getTraceRestorePreview(id, c.req.param("checkpointId"));
       return preview ? c.json(preview) : c.json({ error: "not found" }, 404);
-    } catch (error) {
-      return c.json({ error: (error as Error).message }, 400);
-    }
+    } catch (error) { return c.json({ error: (error as Error).message }, 400); }
   });
 
   app.post("/sessions/:id/trace/checkpoints/:checkpointId/restore", async (c) => {
     const id = c.req.param("id");
-    const body = (await c.req.json().catch(() => ({}))) as { stateToken?: unknown };
-    if (typeof body.stateToken !== "string" || !body.stateToken) return c.json({ error: "stateToken required" }, 400);
+    const parsed = TraceStateTokenRequestSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: "stateToken required" }, 400);
     await manager.ensureLoaded(id);
     try {
-      const result = await manager.restoreTraceCheckpoint(id, c.req.param("checkpointId"), body.stateToken);
+      const result = await manager.restoreTraceCheckpoint(id, c.req.param("checkpointId"), parsed.data.stateToken);
       return result ? c.json(result) : c.json({ error: "not found" }, 404);
     } catch (error) {
       const code = (error as Error & { code?: string }).code;
@@ -312,15 +293,14 @@ export function createServer(opts: SessionManagerOptions & { manager?: SessionMa
     try {
       const range = c.req.header("range");
       if (range) {
-        const match = /^bytes=(\d+)-(\d*)$/.exec(range.trim());
-        if (!match) return c.json({ error: "only one explicit byte range is supported" }, 416);
+        const match = /^bytes=(\d+)-(\d*)$/.exec(range);
+        if (!match) return c.json({ error: "only one explicit bytes range is supported" }, 416);
         const result = await manager.readSessionFileRange(c.req.param("id"), path, Number(match[1]), match[2] ? Number(match[2]) : undefined);
-        return new Response(result.buffer, { status: 206, headers: {
-          "content-type": "application/octet-stream",
-          "content-length": String(result.buffer.length),
-          "content-range": `bytes ${result.start}-${result.end}/${result.totalSize}`,
-          "accept-ranges": "bytes",
-        } });
+        c.header("Content-Type", "application/octet-stream");
+        c.header("Content-Length", String(result.buffer.length));
+        c.header("Content-Range", `bytes ${result.start}-${result.end}/${result.totalSize}`);
+        c.header("Accept-Ranges", "bytes");
+        return c.body(result.buffer as unknown as ArrayBuffer, 206);
       }
       const buf = await manager.readSessionFileRaw(c.req.param("id"), path);
       c.header("Content-Type", "application/octet-stream");
@@ -330,13 +310,6 @@ export function createServer(opts: SessionManagerOptions & { manager?: SessionMa
     } catch (err) {
       return c.json({ error: (err as Error).message }, 404);
     }
-  });
-
-  app.get("/sessions/:id/files/neuro-preview", async (c) => {
-    const path = c.req.query("path");
-    if (!path) return c.json({ error: "path required" }, 400);
-    try { return c.json(await manager.previewNeuroFile(c.req.param("id"), path)); }
-    catch (err) { return c.json({ error: (err as Error).message }, 400); }
   });
 
   app.delete("/sessions/:id/files", async (c) => {

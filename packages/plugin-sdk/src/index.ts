@@ -1,5 +1,13 @@
+import { compare, satisfies, valid, validRange } from "semver";
+import {
+  PREVIEW_RPC_VERSION,
+  type PreviewerContribution,
+  type PreviewerMatch,
+} from "./preview.js";
+
+export * from "./preview.js";
+
 export const PLUGIN_API_VERSION = "1" as const;
-export const PREVIEW_RPC_VERSION = "1" as const;
 export const AGENT_INSTRUCTIONS_PROTOCOL_VERSION = "1" as const;
 export const KNOWLEDGE_SERVICE_PROTOCOL_VERSION = "1" as const;
 export const LITERATURE_SERVICE_PROTOCOL_VERSION = "1" as const;
@@ -20,29 +28,6 @@ export interface PluginDependency {
   id: string;
   version: string;
   optional?: boolean;
-}
-
-export interface PreviewDatasetRule {
-  kind: "stem-siblings";
-  companions: string[];
-  required?: string[];
-}
-
-export interface PreviewerMatch {
-  extensions?: string[];
-  mimeTypes?: string[];
-  dataset?: string | PreviewDatasetRule;
-}
-
-export interface PreviewerContribution {
-  id: string;
-  match?: PreviewerMatch;
-  /** Legacy v0 form; normalized into match.extensions by parsePluginManifest. */
-  extensions?: string[];
-  priority?: number;
-  mode?: "readonly" | "editable";
-  delivery?: "whole" | "range" | "derived";
-  entry: string;
 }
 
 export interface EntryContribution { id: string; title: string; entry: string; }
@@ -87,29 +72,76 @@ export interface PluginManifest {
   contributes?: PluginContributions;
 }
 
-export interface PreviewFileDescriptor {
-  name: string;
-  size: number;
-  mime?: string;
-  handle?: string;
+export interface PluginCompatibilityIssue {
+  code: string;
+  severity: "warning" | "error";
+  message: string;
+  subject?: string;
 }
 
-/** A host-selected sibling file for a compound dataset (for example BrainVision). */
-export interface PreviewCompanionFile extends PreviewFileDescriptor { buffer?: ArrayBuffer; }
-export interface PreviewDatasetDescriptor { kind: string; primaryHandle: string; members: PreviewFileDescriptor[]; }
+export interface PluginCompatibility {
+  brainpilotVersion: string;
+  requiredRange?: string;
+  declared: boolean;
+  compatible: boolean;
+  status: "compatible" | "warning" | "incompatible";
+  issues: PluginCompatibilityIssue[];
+}
 
-export type PreviewHostToPluginMessage =
-  | { type: "preview/initialize"; rpcVersion: typeof PREVIEW_RPC_VERSION; token: string; theme?: "light" | "dark" }
-  | { type: "preview/open"; rpcVersion: typeof PREVIEW_RPC_VERSION; token: string; requestId: string; file: PreviewFileDescriptor; buffer: ArrayBuffer; companions?: PreviewCompanionFile[]; dataset?: PreviewDatasetDescriptor; derived?: unknown }
-  | { type: "preview/range-result"; rpcVersion: typeof PREVIEW_RPC_VERSION; token: string; requestId: string; handle: string; offset: number; totalSize: number; buffer: ArrayBuffer }
-  | { type: "preview/dispose"; rpcVersion: typeof PREVIEW_RPC_VERSION; token: string };
+export interface PluginArtifact { url: string; sha256: string; }
 
-export type PreviewPluginToHostMessage =
-  | { type: "preview/ready"; rpcVersion: typeof PREVIEW_RPC_VERSION; token: string }
-  | { type: "preview/rendered"; rpcVersion: typeof PREVIEW_RPC_VERSION; token: string; requestId: string; metadata?: Record<string, unknown> }
-  | { type: "preview/error"; rpcVersion: typeof PREVIEW_RPC_VERSION; token: string; requestId?: string; message: string }
-  | { type: "preview/resize"; rpcVersion: typeof PREVIEW_RPC_VERSION; token: string; height: number }
-  | { type: "preview/read-range"; rpcVersion: typeof PREVIEW_RPC_VERSION; token: string; requestId: string; handle: string; offset: number; length: number };
+export interface MarketplaceRelease {
+  version: string;
+  manifest: PluginManifest;
+  artifact: PluginArtifact;
+  publishedAt: string;
+  releaseNotes: string;
+}
+
+export interface MarketplaceEntry {
+  manifest: PluginManifest;
+  publisher: string;
+  artifact?: PluginArtifact;
+  verified?: boolean;
+  homepage?: string;
+  status?: "test";
+  releases?: MarketplaceRelease[];
+  compatibility?: PluginCompatibility;
+  latestCompatibleVersion?: string;
+  source?: { id: string; type: "builtin" | "local" | "https" };
+}
+
+export interface MarketplaceSourceStatus {
+  id: string;
+  type: "builtin" | "local" | "https";
+  enabled: boolean;
+  status: "ready" | "error";
+  pluginCount: number;
+  url?: string;
+  error?: string;
+}
+
+export interface InstalledPlugin {
+  manifest: PluginManifest;
+  publisher: string;
+  verified: boolean;
+  enabled: boolean;
+  installedAt: string;
+  activeVersion: string;
+  previousVersion?: string;
+  updatedAt?: string;
+  compatibility?: PluginCompatibility;
+}
+
+export interface PluginUpdateStatus {
+  pluginId: string;
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  previousVersion?: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+}
 
 export interface KnowledgeServiceCapabilities {
   protocolVersion: typeof KNOWLEDGE_SERVICE_PROTOCOL_VERSION;
@@ -126,7 +158,6 @@ export interface LiteratureSearchRequest { query: string; limit?: number; }
 export interface LiteratureSearchResult { citation: ServiceCitation; abstract?: string; }
 
 const ID = /^[a-z0-9]+(?:[._-][a-z0-9]+)+$/;
-const VERSION = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const KINDS = new Set<LegacyPluginKind>(["skill-pack", "knowledge-base", "previewer", "ui-panel", "literature-provider", "workflow"]);
 const CATEGORIES = new Set<PluginCategory>(["skills", "knowledge", "visualization", "analysis", "workflow", "other"]);
 const PERMISSIONS = new Set<PluginPermission>(["read:workspace", "read:data", "compute:worker", "compute:container", "network"]);
@@ -134,13 +165,14 @@ const ENVIRONMENTS = new Set<PluginEnvironment>(["local", "cloud", "browser"]);
 
 function object(value: unknown): value is Record<string, unknown> { return Boolean(value) && typeof value === "object" && !Array.isArray(value); }
 function stringArray(value: unknown): string[] | null { return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : null; }
+function uniqueIds(values: Array<{ id: string }>): boolean { return new Set(values.map((value) => value.id)).size === values.length; }
+export function isPluginVersion(value: string): boolean { return valid(value) === value; }
 export function isSafePluginPath(value: string): boolean { return Boolean(value) && !value.startsWith("/") && !value.startsWith("\\") && !/^[A-Za-z]:/.test(value) && !value.split(/[\\/]/).includes(".."); }
-export function previewerExtensions(value: PreviewerContribution): string[] { return value.match?.extensions ?? value.extensions ?? []; }
 
 export function parsePluginManifest(value: unknown): PluginManifest | null {
   if (!object(value)) return null;
   const { id, version, apiVersion, displayName, description } = value;
-  if (typeof id !== "string" || !ID.test(id) || typeof version !== "string" || !VERSION.test(version) || apiVersion !== PLUGIN_API_VERSION || typeof displayName !== "string" || !displayName.trim() || typeof description !== "string" || !description.trim()) return null;
+  if (typeof id !== "string" || !ID.test(id) || typeof version !== "string" || !isPluginVersion(version) || apiVersion !== PLUGIN_API_VERSION || typeof displayName !== "string" || !displayName.trim() || typeof description !== "string" || !description.trim()) return null;
   const kind = value.kind === undefined ? undefined : value.kind;
   if (kind !== undefined && (typeof kind !== "string" || !KINDS.has(kind as LegacyPluginKind))) return null;
   const categories = value.categories === undefined ? undefined : stringArray(value.categories);
@@ -182,6 +214,7 @@ export function parsePluginManifest(value: unknown): PluginManifest | null {
         if (extensions.length === 0 || extensions.some((extension) => !extension.startsWith("."))) return null;
         previewers.push({ id: raw.id, entry: raw.entry, match: { ...match, extensions }, ...(typeof raw.priority === "number" ? { priority: raw.priority } : {}), ...(raw.mode ? { mode: raw.mode as "readonly" | "editable" } : {}), ...(raw.delivery ? { delivery: raw.delivery as PreviewerContribution["delivery"] } : {}) });
       }
+      if (!uniqueIds(previewers)) return null;
       contributes.previewers = previewers;
     }
     const entryGroups = [
@@ -198,6 +231,7 @@ export function parsePluginManifest(value: unknown): PluginManifest | null {
         if (!title) return null;
         normalized.push({ ...item, id: item.id, title, entry: item.entry });
       }
+      if (!uniqueIds(normalized as Array<{ id: string }>)) return null;
       contributes[key] = normalized as never;
     }
     if (value.contributes.agentInstructions !== undefined) {
@@ -210,6 +244,7 @@ export function parsePluginManifest(value: unknown): PluginManifest | null {
         if (item.priority !== undefined && (typeof item.priority !== "number" || !Number.isFinite(item.priority))) return null;
         instructions.push({ id: item.id, title: item.title.trim(), entry: item.entry, targets, mode: "append", ...(typeof item.priority === "number" ? { priority: item.priority } : {}) });
       }
+      if (!uniqueIds(instructions)) return null;
       contributes.agentInstructions = instructions;
     }
   }
@@ -233,9 +268,10 @@ export function parsePluginManifest(value: unknown): PluginManifest | null {
       if (!object(dependency) || typeof dependency.id !== "string" || !ID.test(dependency.id) || typeof dependency.version !== "string" || !isBrainPilotVersionRange(dependency.version) || (dependency.optional !== undefined && typeof dependency.optional !== "boolean")) return null;
       dependencies.push({ id: dependency.id, version: dependency.version, ...(dependency.optional === true ? { optional: true } : {}) });
     }
+    if (!uniqueIds(dependencies) || dependencies.some((dependency) => dependency.id === id)) return null;
   }
   const conflicts = value.conflicts === undefined ? undefined : stringArray(value.conflicts);
-  if (conflicts?.some((conflict) => !ID.test(conflict))) return null;
+  if (conflicts?.some((conflict) => !ID.test(conflict) || conflict === id)) return null;
   return { id, version, apiVersion: PLUGIN_API_VERSION, displayName: displayName.trim(), description: description.trim(), ...(categories ? { categories: [...new Set(categories)] as PluginCategory[] } : {}), ...(kind ? { kind: kind as LegacyPluginKind } : {}), ...(engines ? { engines } : {}), ...(protocols ? { protocols } : {}), ...(environments ? { environments: [...new Set(environments)] as PluginEnvironment[] } : {}), ...(dependencies ? { dependencies } : {}), ...(conflicts ? { conflicts: [...new Set(conflicts)] } : {}), ...(permissions ? { permissions: [...new Set(permissions)] as PluginPermission[] } : {}), ...(contributes ? { contributes } : {}) };
 }
 
@@ -245,45 +281,16 @@ export function parsePublishablePluginManifest(value: unknown): PluginManifest |
   return manifest?.engines?.brainpilot && isBrainPilotVersionRange(manifest.engines.brainpilot) ? manifest : null;
 }
 
-export function isPreviewPluginMessage(value: unknown): value is PreviewPluginToHostMessage {
-  if (!object(value) || value.rpcVersion !== PREVIEW_RPC_VERSION || typeof value.token !== "string" || typeof value.type !== "string") return false;
-  if (value.type === "preview/read-range") return typeof value.requestId === "string" && typeof value.handle === "string" && typeof value.offset === "number" && value.offset >= 0 && typeof value.length === "number" && value.length > 0;
-  return value.type === "preview/ready" || value.type === "preview/rendered" || value.type === "preview/error" || value.type === "preview/resize";
-}
-
-function versionTuple(version: string): [number, number, number] | null {
-  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
-  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
-}
-
-function compareVersion(left: string, right: string): number {
-  const a = versionTuple(left); const b = versionTuple(right);
-  if (!a || !b) return Number.NaN;
-  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
-  return 0;
-}
-
-const ENGINE_RANGE_CLAUSE = /^(>=|<=|>|<|=|\^|~)?(\d+\.\d+\.\d+)$/;
-
 export function isBrainPilotVersionRange(range: string | undefined): range is string {
-  return Boolean(range?.trim()) && range!.trim().split(/\s+/).every((clause) => ENGINE_RANGE_CLAUSE.test(clause));
+  return Boolean(range?.trim()) && validRange(range) !== null;
 }
 
-/** Minimal engine-range support for exact, >=, >, <=, < and whitespace-AND ranges. */
+/** Standard npm SemVer range compatibility. */
 export function isBrainPilotVersionCompatible(range: string | undefined, current: string): boolean {
   if (!range?.trim()) return true;
-  return range.trim().split(/\s+/).every((clause) => {
-    const match = ENGINE_RANGE_CLAUSE.exec(clause);
-    if (!match) return false;
-    const operator = match[1] ?? "="; const target = match[2]!; const compared = compareVersion(current, target);
-    if (!Number.isFinite(compared)) return false;
-    if (operator === ">=") return compared >= 0; if (operator === ">") return compared > 0;
-    if (operator === "<=") return compared <= 0; if (operator === "<") return compared < 0;
-    if (operator === "^") {
-      const now = versionTuple(current)!; const base = versionTuple(target)!;
-      return compared >= 0 && (base[0] > 0 ? now[0] === base[0] : base[1] > 0 ? now[0] === 0 && now[1] === base[1] : now[0] === 0 && now[1] === 0 && now[2] === base[2]);
-    }
-    if (operator === "~") return compared >= 0 && versionTuple(current)!.slice(0, 2).join(".") === versionTuple(target)!.slice(0, 2).join(".");
-    return compared === 0;
-  });
+  return valid(current) !== null && satisfies(current, range);
+}
+
+export function comparePluginVersions(left: string, right: string): number {
+  return compare(left, right);
 }

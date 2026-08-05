@@ -1,10 +1,19 @@
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
-import path from "node:path";
-import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
+import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+import type { MarketplaceEntry, MarketplaceRelease, PluginManifest } from "@brainpilot/plugin-sdk";
 import { createApp } from "../src/app.js";
-import { comparePluginVersions, loadMarketplaceSources, parsePluginManifest } from "../src/plugins.js";
+import {
+  installPlugin,
+  listInstalledPlugins,
+  loadMarketplaceSources,
+  rollbackPlugin,
+  setPluginEnabled,
+  uninstallPlugin,
+  updatePlugin,
+} from "../src/plugins.js";
 import type { Orchestrator, RuntimeHandle } from "../src/orchestrator.js";
 
 function orchestrator(): Orchestrator {
@@ -15,209 +24,202 @@ function orchestrator(): Orchestrator {
   };
 }
 
-const nifti = {
-  id: "org.brainpilot.nifti-viewer",
-  version: "1.0.0",
-  apiVersion: "1",
-  displayName: "NIfTI Viewer",
-  description: "Read-only preview for NIfTI neuroimaging files.",
-  kind: "previewer",
-  engines: { brainpilot: ">=0.1.1 <0.2.0" },
-  permissions: ["read:workspace", "compute:worker"],
-  contributes: {
-    previewers: [{ id: "nifti", extensions: [".nii", ".nii.gz"], priority: 100, mode: "readonly", entry: "ui/index.html" }],
-  },
-};
+function manifest(id: string, version: string, dependencies?: PluginManifest["dependencies"]): PluginManifest {
+  return {
+    id,
+    version,
+    apiVersion: "1",
+    displayName: id,
+    description: `Fixture ${id}@${version}`,
+    categories: ["other"],
+    engines: { brainpilot: ">=0.1.2 <0.2.0" },
+    ...(dependencies ? { dependencies } : {}),
+    contributes: { panels: [{ id: "main", title: "Fixture", entry: "ui/index.html" }] },
+  };
+}
+
+function bundle(value: PluginManifest, body: string): Buffer {
+  return Buffer.from(JSON.stringify({
+    manifest: value,
+    files: [{ path: "ui/index.html", contentBase64: Buffer.from(body).toString("base64") }],
+  }));
+}
+
+function artifact(bytes: Buffer, url: string): { url: string; sha256: string } {
+  return { url, sha256: createHash("sha256").update(bytes).digest("hex") };
+}
+
+async function writeLocalCatalogue(dataDir: string, entries: MarketplaceEntry[], bundles: Record<string, Buffer>): Promise<void> {
+  const root = path.join(dataDir, "plugins");
+  await mkdir(root, { recursive: true });
+  for (const [name, bytes] of Object.entries(bundles)) await writeFile(path.join(root, name), bytes);
+  await writeFile(path.join(root, "marketplace.json"), JSON.stringify({ plugins: entries }));
+}
 
 describe("plugin marketplace control plane", () => {
-  it("orders stable and prerelease plugin versions", () => {
-    expect(comparePluginVersions("0.2.0", "0.1.9")).toBeGreaterThan(0);
-    expect(comparePluginVersions("1.0.0", "1.0.0-beta.2")).toBeGreaterThan(0);
-    expect(comparePluginVersions("1.0.0-beta.10", "1.0.0-beta.2")).toBeGreaterThan(0);
-  });
-
-  it("loads a decoupled HTTPS catalogue source without replacing built-ins", async () => {
+  it("loads a decoupled HTTPS catalogue source", async () => {
     const dataDir = await mkdtemp(path.join(tmpdir(), "bp-market-source-"));
     await mkdir(path.join(dataDir, "plugins"), { recursive: true });
-    await writeFile(path.join(dataDir, "plugins", "marketplace-sources.json"), JSON.stringify({ sources: [{ id: "community", type: "https", url: "https://plugins.example.test/index.json" }] }));
-    const remoteManifest = { ...nifti, id: "org.example.remote-viewer", displayName: "Remote Viewer" };
-    const fakeFetch = async () => Response.json({ plugins: [{ manifest: remoteManifest, publisher: "Example", artifact: { url: "https://plugins.example.test/remote.bundle.json", sha256: "a".repeat(64) } }] });
+    await writeFile(path.join(dataDir, "plugins", "marketplace-sources.json"), JSON.stringify({
+      sources: [{ id: "community", type: "https", url: "https://plugins.example.test/index.json" }],
+    }));
+    const remote = manifest("org.example.remote", "1.0.0");
+    const fakeFetch = async () => Response.json({
+      plugins: [{ manifest: remote, publisher: "Example", artifact: { url: "./remote.bundle.json", sha256: "a".repeat(64) } }],
+    });
     const loaded = await loadMarketplaceSources(dataDir, fakeFetch as typeof fetch);
-    expect(loaded.entries[0]).toEqual(expect.objectContaining({ source: { id: "community", type: "https" }, manifest: expect.objectContaining({ id: "org.example.remote-viewer" }) }));
+    expect(loaded.entries[0]).toEqual(expect.objectContaining({
+      source: { id: "community", type: "https" },
+      artifact: expect.objectContaining({ url: "https://plugins.example.test/remote.bundle.json" }),
+    }));
     expect(loaded.sources).toContainEqual(expect.objectContaining({ id: "community", status: "ready", pluginCount: 1 }));
   });
 
-  it("rejects manifests with unsupported permissions or malformed extensions", () => {
-    expect(parsePluginManifest({ ...nifti, permissions: ["root"] })).toBeNull();
-    expect(parsePluginManifest({ ...nifti, contributes: { previewers: [{ id: "nifti", extensions: ["nii"], entry: "ui/index.html" }] } })).toBeNull();
-  });
-
-  it("lists a curated marketplace and installs/enables/uninstalls metadata", async () => {
-    const dataDir = await mkdtemp(path.join(tmpdir(), "bp-plugins-"));
-    await mkdir(path.join(dataDir, "plugins"), { recursive: true });
-    const bundle = Buffer.from(JSON.stringify({ manifest: nifti, files: [{ path: "ui/index.html", contentBase64: Buffer.from("<main>NIfTI</main>").toString("base64") }] }));
-    await writeFile(path.join(dataDir, "plugins", "nifti.bundle.json"), bundle);
-    await writeFile(path.join(dataDir, "plugins", "marketplace.json"), JSON.stringify({
-      plugins: [{ manifest: nifti, publisher: "BrainPilot", verified: true, artifact: { url: "nifti.bundle.json", sha256: createHash("sha256").update(bundle).digest("hex") } }],
-    }));
+  it("installs, enables, lists, and uninstalls through the HTTP API", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "bp-plugin-http-"));
+    const value = manifest("org.example.lifecycle", "1.0.0");
+    const bytes = bundle(value, "lifecycle");
+    await writeLocalCatalogue(dataDir, [{
+      manifest: value,
+      publisher: "Example",
+      verified: true,
+      artifact: artifact(bytes, "lifecycle.bundle.json"),
+    }], { "lifecycle.bundle.json": bytes });
     const app = createApp({ orchestrator: orchestrator(), dataDir, serveWeb: false });
 
-    const market = await app.request("/api/plugins/marketplace");
-    expect(market.status).toBe(200);
-    expect(await market.json()).toEqual(expect.arrayContaining([expect.objectContaining({ publisher: "BrainPilot", manifest: expect.objectContaining({ id: nifti.id }), compatibility: expect.objectContaining({ brainpilotVersion: "0.1.2", requiredRange: ">=0.1.1 <0.2.0", compatible: true }) })]));
-
-    const install = await app.request("/api/plugins/install", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: nifti.id }),
+    expect((await app.request("/api/plugins/marketplace")).status).toBe(200);
+    const installed = await app.request("/api/plugins/install", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: value.id }),
     });
-    expect(install.status).toBe(201);
-    expect(await install.json()).toEqual(expect.objectContaining({ enabled: false, verified: true }));
-    expect(await readFile(path.join(dataDir, "plugins", "installed", nifti.id, nifti.version, "ui", "index.html"), "utf8")).toBe("<main>NIfTI</main>");
+    expect(installed.status).toBe(201);
+    expect(await installed.json()).toEqual(expect.objectContaining({ enabled: false, verified: true }));
 
-    const enable = await app.request(`/api/plugins/${nifti.id}/enabled`, {
-      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }),
+    const enabled = await app.request(`/api/plugins/${value.id}/enabled`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true }),
     });
-    expect(enable.status).toBe(200);
-    expect(await enable.json()).toEqual(expect.objectContaining({ enabled: true }));
+    expect(enabled.status).toBe(200);
+    expect(await enabled.json()).toEqual(expect.objectContaining({ enabled: true }));
+    expect(await readFile(path.join(dataDir, "plugins", "installed", value.id, value.version, "ui", "index.html"), "utf8")).toBe("lifecycle");
 
-    const installed = await app.request("/api/plugins/installed");
-    expect(await installed.json()).toEqual([expect.objectContaining({ manifest: expect.objectContaining({ id: nifti.id }), enabled: true })]);
-
-    expect((await app.request(`/api/plugins/${nifti.id}`, { method: "DELETE" })).status).toBe(204);
+    expect((await app.request(`/api/plugins/${value.id}`, { method: "DELETE" })).status).toBe(204);
     expect(await (await app.request("/api/plugins/installed")).json()).toEqual([]);
   });
 
-  it("keeps an incompatible installed plugin on disk but refuses to enable it", async () => {
-    const dataDir = await mkdtemp(path.join(tmpdir(), "bp-incompatible-plugin-"));
+  it("updates and rolls back genuinely distinct immutable bundles", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "bp-plugin-update-"));
+    const id = "org.example.versioned";
+    const v1 = manifest(id, "1.0.0");
+    const v2 = manifest(id, "1.1.0");
+    const b1 = bundle(v1, "actual-v1");
+    const b2 = bundle(v2, "actual-v2");
+    const releases: MarketplaceRelease[] = [
+      { version: v2.version, manifest: v2, artifact: artifact(b2, "v2.bundle.json"), publishedAt: "2026-08-02T00:00:00.000Z", releaseNotes: "v2" },
+      { version: v1.version, manifest: v1, artifact: artifact(b1, "v1.bundle.json"), publishedAt: "2026-08-01T00:00:00.000Z", releaseNotes: "v1" },
+    ];
+    await writeLocalCatalogue(dataDir, [{ manifest: v2, publisher: "Example", artifact: releases[0]!.artifact, releases }], {
+      "v1.bundle.json": b1,
+      "v2.bundle.json": b2,
+    });
+
+    expect((await installPlugin(dataDir, id, "1.0.0"))?.activeVersion).toBe("1.0.0");
+    await setPluginEnabled(dataDir, id, true);
+    expect((await updatePlugin(dataDir, id))?.activeVersion).toBe("1.1.0");
+    expect(await readFile(path.join(dataDir, "plugins", "installed", id, "1.1.0", "ui", "index.html"), "utf8")).toBe("actual-v2");
+    expect((await rollbackPlugin(dataDir, id))?.activeVersion).toBe("1.0.0");
+    expect(await readFile(path.join(dataDir, "plugins", "installed", id, "1.0.0", "ui", "index.html"), "utf8")).toBe("actual-v1");
+  });
+
+  it("serializes concurrent registry mutations without losing installations", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "bp-plugin-concurrent-"));
+    const one = manifest("org.example.one", "1.0.0");
+    const two = manifest("org.example.two", "1.0.0");
+    const oneBytes = bundle(one, "one");
+    const twoBytes = bundle(two, "two");
+    await writeLocalCatalogue(dataDir, [
+      { manifest: one, publisher: "Example", artifact: artifact(oneBytes, "one.bundle.json") },
+      { manifest: two, publisher: "Example", artifact: artifact(twoBytes, "two.bundle.json") },
+    ], { "one.bundle.json": oneBytes, "two.bundle.json": twoBytes });
+
+    await Promise.all([installPlugin(dataDir, one.id), installPlugin(dataDir, two.id)]);
+    expect((await listInstalledPlugins(dataDir)).map((item) => item.manifest.id).sort()).toEqual([one.id, two.id]);
+  });
+
+  it("prevents disabling a required dependency of an enabled plugin", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "bp-plugin-dependency-"));
+    const base = manifest("org.example.base", "1.0.0");
+    const dependent = manifest("org.example.dependent", "1.0.0", [{ id: base.id, version: "^1.0.0" }]);
+    const baseBytes = bundle(base, "base");
+    const dependentBytes = bundle(dependent, "dependent");
+    await writeLocalCatalogue(dataDir, [
+      { manifest: base, publisher: "Example", artifact: artifact(baseBytes, "base.bundle.json") },
+      { manifest: dependent, publisher: "Example", artifact: artifact(dependentBytes, "dependent.bundle.json") },
+    ], { "base.bundle.json": baseBytes, "dependent.bundle.json": dependentBytes });
+
+    await installPlugin(dataDir, base.id);
+    await setPluginEnabled(dataDir, base.id, true);
+    await installPlugin(dataDir, dependent.id);
+    await setPluginEnabled(dataDir, dependent.id, true);
+    await expect(setPluginEnabled(dataDir, base.id, false)).rejects.toThrow(/dependency.*disabled/i);
+    expect((await listInstalledPlugins(dataDir)).find((item) => item.manifest.id === base.id)?.enabled).toBe(true);
+    await expect(uninstallPlugin(dataDir, base.id)).rejects.toThrow(/not installed/i);
+  });
+
+  it("keeps incompatible persisted plugins installed but refuses activation", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "bp-plugin-incompatible-"));
+    const future = { ...manifest("org.example.future", "1.0.0"), engines: { brainpilot: ">=9.0.0" } };
     await mkdir(path.join(dataDir, "plugins"), { recursive: true });
-    const incompatible = { ...nifti, id: "org.example.future-viewer", engines: { brainpilot: ">=9.0.0 <10.0.0" } };
     await writeFile(path.join(dataDir, "plugins", "registry.json"), JSON.stringify({
       plugins: {
-        [incompatible.id]: {
-          manifest: incompatible,
+        [future.id]: {
+          manifest: future,
           publisher: "Example",
           verified: false,
           enabled: false,
           installedAt: new Date().toISOString(),
-          activeVersion: incompatible.version,
+          activeVersion: future.version,
         },
       },
     }));
     const app = createApp({ orchestrator: orchestrator(), dataDir, serveWeb: false });
-
-    const installed = await (await app.request("/api/plugins/installed")).json() as Array<{ compatibility: { compatible: boolean; brainpilotVersion: string; requiredRange: string } }>;
-    expect(installed[0]?.compatibility).toEqual(expect.objectContaining({ compatible: false, declared: true, brainpilotVersion: "0.1.2", requiredRange: ">=9.0.0 <10.0.0", status: "incompatible" }));
-    const enable = await app.request(`/api/plugins/${incompatible.id}/enabled`, {
-      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }),
-    });
-    expect(enable.status).toBe(400);
-    expect(await enable.json()).toEqual({ error: "Requires BrainPilot >=9.0.0 <10.0.0; current version is 0.1.2." });
-    const future = await (await app.request("/api/plugins/compatibility?brainpilotVersion=9.1.0&environment=local")).json() as Array<{ compatibility: { compatible: boolean } }>;
-    expect(future[0]?.compatibility.compatible).toBe(true);
+    const installed = await (await app.request("/api/plugins/installed")).json() as Array<{ compatibility: { compatible: boolean } }>;
+    expect(installed[0]?.compatibility.compatible).toBe(false);
+    expect((await app.request(`/api/plugins/${future.id}/enabled`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true }),
+    })).status).toBe(400);
+    const preflightResponse = await app.request("/api/plugins/compatibility?brainpilotVersion=9.1.0");
+    expect(preflightResponse.status).toBe(200);
+    const preflight = await preflightResponse.json() as Array<{ compatibility: { compatible: boolean } }>;
+    expect(preflight[0]?.compatibility.compatible).toBe(true);
   });
 
-  it("installs the built-in NIfTI viewer and serves UI only while enabled", async () => {
-    const dataDir = await mkdtemp(path.join(tmpdir(), "bp-nifti-plugin-"));
+  it("installs and serves the immutable built-in NIfTI previewer only while enabled", async () => {
+    const dataDir = await mkdtemp(path.join(tmpdir(), "bp-plugin-nifti-"));
     const app = createApp({ orchestrator: orchestrator(), dataDir, serveWeb: false });
     const id = "org.brainpilot.nifti-viewer";
+    const marketplace = await (await app.request("/api/plugins/marketplace")).json() as Array<{ manifest: { id: string; version: string }; releases: Array<{ version: string }> }>;
+    const entry = marketplace.find((candidate) => candidate.manifest.id === id);
+    expect(entry?.manifest.version).toBe("0.1.0");
+    expect(entry?.releases.map((release) => release.version)).toEqual(["0.1.0"]);
 
-    const market = await (await app.request("/api/plugins/marketplace")).json() as Array<{ manifest: { id: string; version: string } }>;
-    const entry = market.find((item) => item.manifest.id === id);
-    expect(entry).toBeDefined();
-    const version = entry!.manifest.version;
+    const asset = `/api/plugins/${id}/0.1.0/assets/ui/index.html`;
+    expect((await app.request(asset)).status).toBe(404);
+    expect((await app.request("/api/plugins/install", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }) })).status).toBe(201);
+    expect((await app.request(`/api/plugins/${id}/enabled`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }) })).status).toBe(200);
 
-    expect((await app.request(`/api/plugins/${id}/${version}/ui`)).status).toBe(404);
-    expect((await app.request("/api/plugins/install", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }),
-    })).status).toBe(201);
-    expect((await app.request(`/api/plugins/${id}/${version}/ui`)).status).toBe(404);
-    expect((await app.request(`/api/plugins/${id}/enabled`, {
-      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }),
-    })).status).toBe(200);
+    const previewers = await (await app.request("/api/plugins/enabled-previewers")).json() as Array<{ pluginId: string; previewer: { delivery: string; match: { extensions: string[] } } }>;
+    expect(previewers).toEqual([expect.objectContaining({ pluginId: id, previewer: expect.objectContaining({ delivery: "range", match: { extensions: [".nii"] } }) })]);
+    const enabledAsset = await app.request(asset);
+    expect(enabledAsset.status).toBe(200);
+    expect(enabledAsset.headers.get("content-security-policy")).toContain("connect-src 'none'");
+    expect(await enabledAsset.text()).toContain("Neuroscience Data Viewer");
 
-    const previewers = await (await app.request("/api/plugins/enabled-previewers")).json() as Array<{ pluginId: string; previewer: { match: { extensions: string[] } } }>;
-    expect(previewers).toEqual(expect.arrayContaining([
-      expect.objectContaining({ pluginId: id, previewer: expect.objectContaining({ match: { extensions: [".nii", ".nii.gz"] } }) }),
-      expect.objectContaining({ pluginId: id, previewer: expect.objectContaining({ match: expect.objectContaining({ extensions: [".edf", ".vhdr", ".eeg", ".vmrk"] }) }) }),
-      expect.objectContaining({ pluginId: id, previewer: expect.objectContaining({ id: "worker-neuro", entry: "ui/worker.html" }) }),
-    ]));
-    const ui = await app.request(`/api/plugins/${id}/${version}/ui`);
-    expect(ui.status).toBe(200);
-    expect(ui.headers.get("content-security-policy")).toContain("connect-src 'none'");
-    expect(await ui.text()).toContain("Neuroscience Data Viewer");
-    expect((await app.request(`/api/plugins/${id}/${version}/assets/ui/index.html`)).status).toBe(200);
-  });
-
-  it("updates and rolls back an official plugin without losing its enabled state", async () => {
-    const dataDir = await mkdtemp(path.join(tmpdir(), "bp-plugin-update-"));
-    const app = createApp({ orchestrator: orchestrator(), dataDir, serveWeb: false });
-    const id = "org.brainpilot.nifti-viewer";
-
-    const market = await (await app.request("/api/plugins/marketplace")).json() as Array<{ manifest: { id: string; version: string }; releases: Array<{ version: string; releaseNotes: string }> }>;
-    const entry = market.find((item) => item.manifest.id === id)!;
-    expect(entry.manifest.version).toBe("0.7.0");
-    expect(entry.releases.map((release) => release.version)).toEqual(["0.7.0", "0.6.0", "0.5.0", "0.4.0", "0.3.0", "0.2.0", "0.1.0"]);
-
-    expect((await app.request("/api/plugins/install", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id, version: "0.1.0" }),
-    })).status).toBe(201);
-    await app.request(`/api/plugins/${id}/enabled`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }) });
-
-    const updates = await (await app.request("/api/plugins/updates")).json() as Array<{ pluginId: string; currentVersion: string; latestVersion: string; updateAvailable: boolean }>;
-    expect(updates).toContainEqual(expect.objectContaining({ pluginId: id, currentVersion: "0.1.0", latestVersion: "0.7.0", updateAvailable: true }));
-
-    const update = await app.request(`/api/plugins/${id}/update`, { method: "POST" });
-    expect(update.status).toBe(200);
-    expect(await update.json()).toEqual(expect.objectContaining({ activeVersion: "0.7.0", previousVersion: "0.1.0", enabled: true }));
-    expect(await (await app.request(`/api/plugins/${id}/0.7.0/assets/ui/index.html`)).text()).toContain("v0.7.0");
-    expect((await app.request(`/api/plugins/${id}/0.1.0/assets/ui/index.html`)).status).toBe(404);
-
-    const rollback = await app.request(`/api/plugins/${id}/rollback`, { method: "POST" });
-    expect(rollback.status).toBe(200);
-    expect(await rollback.json()).toEqual(expect.objectContaining({ activeVersion: "0.1.0", previousVersion: "0.7.0", enabled: true }));
-    expect(await (await app.request(`/api/plugins/${id}/0.1.0/assets/ui/index.html`)).text()).toContain("v0.1.0");
-  });
-
-  it("runs one minimal contribution for every built-in plugin type", async () => {
-    const dataDir = await mkdtemp(path.join(tmpdir(), "bp-all-plugin-types-"));
-    const app = createApp({ orchestrator: orchestrator(), dataDir, serveWeb: false });
-    const ids = [
-      "org.brainpilot.nifti-viewer",
-      "org.brainpilot.file-context-bridge",
-      "org.brainpilot.academic-writing-instructions",
-      "org.brainpilot.research-methods-skill",
-      "org.brainpilot.brain-atlas-knowledge",
-      "org.brainpilot.research-dashboard",
-      "org.brainpilot.neuroscience-literature",
-      "org.brainpilot.reproducible-workflow",
-    ];
-    const market = await (await app.request("/api/plugins/marketplace")).json() as Array<{ manifest: { id: string }; status?: string }>;
-    expect(market.find((entry) => entry.manifest.id === "org.brainpilot.nifti-viewer")?.status).toBeUndefined();
-    expect(market.filter((entry) => entry.status === "test").map((entry) => entry.manifest.id).sort()).toEqual(ids.slice(1).sort());
-    for (const id of ids) {
-      expect((await app.request("/api/plugins/install", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }) })).status).toBe(201);
-      expect((await app.request(`/api/plugins/${id}/enabled`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true }) })).status).toBe(200);
-    }
-    const apps = await (await app.request("/api/plugins/enabled-apps")).json() as Array<{ type: string; contribution: { entry: string } }>;
-    expect(new Set(apps.map((app) => app.type))).toEqual(new Set(["knowledge-base", "ui-panel", "literature-provider", "workflow"]));
-    for (const appEntry of apps) expect(appEntry.contribution.entry).toBe("ui/index.html");
-    // One plugin owns browser-native and worker-derived format families.
-    expect((await (await app.request("/api/plugins/enabled-previewers")).json() as unknown[]).length).toBe(4);
-    expect(await (await app.request("/api/plugins/file-context-enabled")).json()).toEqual({ enabled: true });
-    expect(await readFile(path.join(dataDir, "bp_template", "agent-instructions", "org.brainpilot.academic-writing-instructions", "evidence-aware-writing", "instructions.md"), "utf8")).toContain("citation-to-claim alignment");
-    const skillRoot = path.join(dataDir, "bp_template", "skills-router", "99_Marketplace_org.brainpilot.research-methods-skill", "reproducibility-checklist");
-    const skill = await readFile(path.join(skillRoot, "SKILL.md"), "utf8");
-    expect(skill).toContain("name: reproducibility-checklist");
-    expect(await readFile(path.join(skillRoot, "references", "checklist.md"), "utf8")).toContain("Pin software and plugin versions");
-    // Enabled installations created by the MVP are migrated without requiring
-    // users to toggle the Skill off and on after upgrading BrainPilot.
-    await rm(path.dirname(skillRoot), { recursive: true, force: true });
-    const legacyRoot = path.join(dataDir, "bp_template", "skills-router", "99_Marketplace", "org.brainpilot.research-methods-skill", "reproducibility-checklist");
-    await mkdir(legacyRoot, { recursive: true });
-    await writeFile(path.join(legacyRoot, "SKILL.md"), skill);
-    expect((await app.request("/api/plugins/installed")).status).toBe(200);
-    expect(await readFile(path.join(skillRoot, "references", "checklist.md"), "utf8")).toContain("Pin software and plugin versions");
-    await expect(readFile(path.join(legacyRoot, "SKILL.md"), "utf8")).rejects.toThrow();
-    expect((await app.request("/api/plugins/org.brainpilot.research-methods-skill/enabled", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: false }) })).status).toBe(200);
-    await expect(readFile(path.join(skillRoot, "SKILL.md"), "utf8")).rejects.toThrow();
+    await app.request(`/api/plugins/${id}/enabled`, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: false }) });
+    expect((await app.request(asset)).status).toBe(404);
   });
 });

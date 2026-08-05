@@ -132,10 +132,6 @@ export type GetSessionStateResponse = z.infer<typeof GetSessionStateResponseSche
 export const GetSessionStatsResponseSchema = SessionStatsSchema;
 export type GetSessionStatsResponse = z.infer<typeof GetSessionStatsResponseSchema>;
 
-/* ------------------------------------------------------------------ *
- * POST /sessions/:id/trace/dependencies/:dependencyId/decision
- * ------------------------------------------------------------------ */
-
 export const TraceDependencyDecisionRequestSchema = z.object({
   decision: z.enum(["accept", "reject"]),
   reason: z.string().optional(),
@@ -143,7 +139,6 @@ export const TraceDependencyDecisionRequestSchema = z.object({
 export type TraceDependencyDecisionRequest = z.infer<typeof TraceDependencyDecisionRequestSchema>;
 export const TraceDependencyDecisionResponseSchema = TraceDependencySchema;
 export type TraceDependencyDecisionResponse = z.infer<typeof TraceDependencyDecisionResponseSchema>;
-
 export const TraceStateTokenRequestSchema = z.object({ stateToken: z.string().min(1) });
 export type TraceStateTokenRequest = z.infer<typeof TraceStateTokenRequestSchema>;
 
@@ -306,7 +301,6 @@ export const RUNTIME_ROUTES = {
   getTrace: { method: "GET", path: "/sessions/:id/trace" },
   getTraceChanges: { method: "GET", path: "/sessions/:id/trace/changes" },
   getAuditReports: { method: "GET", path: "/sessions/:id/audits" },
-  shareAuditReportWithPi: { method: "POST", path: "/sessions/:id/audits/:auditId/share-with-pi" },
   decideTraceDependency: { method: "POST", path: "/sessions/:id/trace/dependencies/:dependencyId/decision" },
   getTraceNodeCheckpoints: { method: "GET", path: "/sessions/:id/trace/nodes/:nodeId/checkpoints" },
   getTraceCausalRollbackPreview: { method: "GET", path: "/sessions/:id/trace/nodes/:nodeId/rollback-preview" },
@@ -344,8 +338,6 @@ export const RUNTIME_ROUTES = {
   listFiles: { method: "GET", path: "/sessions/:id/files" },
   readFile: { method: "GET", path: "/sessions/:id/files/content" },
   readRawFile: { method: "GET", path: "/sessions/:id/files/raw" },
-  /** Bounded, trusted-worker derived preview for supported neuroscience files. */
-  previewNeuroFile: { method: "GET", path: "/sessions/:id/files/neuro-preview" },
   deleteFile: { method: "DELETE", path: "/sessions/:id/files" },
   /**
    * #47/#256: upload a file into the workspace. Two shapes negotiated by

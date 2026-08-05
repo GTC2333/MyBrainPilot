@@ -83,7 +83,6 @@ export function buildProgram(deps: ProgramDeps = {}): Command {
     .description("Start the BrainPilot backend (+runtime) and open the UI (foreground by default; Ctrl-C to stop)")
     .option("-d, --dir <path>", "data directory (default ./brainpilot)")
     .option("-p, --port <n>", "backend port (runtime uses port+1)", parsePort)
-    .option("--host <host>", "host/interface to bind (default 127.0.0.1)")
     .option("--detach", "run the backend as a background process")
     .option("--no-open", "do not open the browser")
     .option(
@@ -97,7 +96,6 @@ export function buildProgram(deps: ProgramDeps = {}): Command {
         {
           dir: opts.dir,
           port: opts.port,
-          host: opts.host,
           foreground,
           open: opts.open,
           mode: opts.mode,
@@ -157,7 +155,7 @@ export function buildProgram(deps: ProgramDeps = {}): Command {
 
   const plugin = program
     .command("plugin")
-    .description("Create, validate, and package BrainPilot plugins");
+    .description("Create, validate, test, and package BrainPilot plugins");
 
   plugin
     .command("create <directory>")
@@ -179,7 +177,9 @@ export function buildProgram(deps: ProgramDeps = {}): Command {
   plugin
     .command("test [directory]")
     .option("--environment <environment>", "host shape: local | cloud | browser", (value) => {
-      if (value !== "local" && value !== "cloud" && value !== "browser") throw new Error(`Invalid plugin environment: ${value}`);
+      if (value !== "local" && value !== "cloud" && value !== "browser") {
+        throw new Error(`Invalid plugin environment: ${value}`);
+      }
       return value as "local" | "cloud" | "browser";
     }, "local")
     .description("Run plugin conformance and host compatibility checks")

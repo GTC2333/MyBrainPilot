@@ -15,14 +15,14 @@ import {
   SettingsData,
   ToolToggles,
   TraceGraph,
-  TraceDependency,
-  TraceCheckpointDetail,
-  TraceRestorePreview,
-  TraceRestoreResult,
-  TraceCausalRollbackPreview,
-  TraceCausalRollbackResult,
   TraceChange,
   AuditReport,
+  TraceDependency,
+  TraceCheckpointDetail,
+  TraceCausalRollbackPreview,
+  TraceCausalRollbackResult,
+  TraceRestorePreview,
+  TraceRestoreResult,
   normalizeFileContent,
   normalizeFileEntry,
   normalizeMcpServer,
@@ -42,12 +42,26 @@ import {
   serializeSettings,
   User,
 } from "../contracts/backend";
-import type { PreviewerContribution } from "@brainpilot/plugin-sdk";
 import { runtimeConfig } from "../config";
 import { mockBackend } from "../mocks/backend";
 import { RawAgUiEvent } from "../contracts/demoBundle";
+import type { EnabledPreviewer } from "@brainpilot/plugin-sdk/preview";
+import type {
+  InstalledPlugin,
+  MarketplaceEntry,
+  MarketplaceSourceStatus,
+  PluginCompatibility,
+  PluginUpdateStatus,
+} from "@brainpilot/plugin-sdk";
+
+export type MarketplaceApiEntry = MarketplaceEntry & { compatibility: PluginCompatibility };
+export type InstalledPluginApiEntry = InstalledPlugin & { compatibility: PluginCompatibility };
 
 const API_BASE = "/api";
+
+function notifyPluginsChanged(): void {
+  if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("brainpilot:plugins-changed"));
+}
 
 // Trust-front: the hosted gateway authenticates via an httpOnly cookie that the
 // browser carries automatically. The frontend never reads, stores, or attaches a
@@ -546,12 +560,8 @@ export const api = {
       });
       if (!res.ok) throw new Error(await parseError(res));
       const contentRange = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
-      return { blob: await res.blob(), offset: contentRange ? Number(contentRange[1]) : offset, totalSize: contentRange ? Number(contentRange[3]) : Number(res.headers.get("content-length") ?? 0) };
-    },
-
-    async neuroPreview(sandboxId: string, path: string): Promise<unknown> {
-      const params = new URLSearchParams({ path });
-      return handleJson(await apiFetch(`${API_BASE}/sandbox/${sandboxId}/files/neuro-preview?${params}`, { headers: authHeaders() }));
+      if (!contentRange) throw new Error("The preview host did not return a valid Content-Range header.");
+      return { blob: await res.blob(), offset: Number(contentRange[1]), totalSize: Number(contentRange[3]) };
     },
 
     async readFileBlob(sandboxId: string, path: string): Promise<Blob> {
@@ -690,10 +700,7 @@ export const api = {
       );
     },
 
-    async interrupt(
-      sessionId: string,
-      agent?: string,
-    ): Promise<{ interrupted: boolean; reason?: "already_idle" }> {
+    async interrupt(sessionId: string, agent?: string): Promise<{ interrupted: boolean; reason?: "already_idle" }> {
       if (runtimeConfig.useMockBackend) {
         return { interrupted: true };
       }
@@ -833,77 +840,54 @@ export const api = {
       return raw.reports ?? [];
     },
 
-    async shareAuditReportWithPi(sessionId: string, auditId: string): Promise<AuditReport> {
-      return handleJson<AuditReport>(
-        await apiFetch(`${API_BASE}/sessions/${sessionId}/audits/${encodeURIComponent(auditId)}/share-with-pi`, {
-          method: "POST",
-          headers: authHeaders(),
-        }),
-      );
-    },
-
-    async decideTraceDependency(
-      sessionId: string,
-      dependencyId: string,
-      decision: "accept" | "reject",
-      reason?: string,
-    ): Promise<TraceDependency> {
-      return handleJson<TraceDependency>(
-        await apiFetch(`${API_BASE}/sessions/${sessionId}/trace/dependencies/${encodeURIComponent(dependencyId)}/decision`, {
-          method: "POST",
-          headers: { ...authHeaders(), "Content-Type": "application/json" },
-          body: JSON.stringify({ decision, ...(reason ? { reason } : {}) }),
-        }),
-      );
+    async decideTraceDependency(sessionId: string, dependencyId: string, decision: "accept" | "reject", reason?: string): Promise<TraceDependency> {
+      return handleJson<TraceDependency>(await apiFetch(
+        `${API_BASE}/sessions/${sessionId}/trace/dependencies/${encodeURIComponent(dependencyId)}/decision`,
+        { method: "POST", headers: { ...authHeaders(), "Content-Type": "application/json" }, body: JSON.stringify({ decision, ...(reason ? { reason } : {}) }) },
+      ));
     },
 
     async getTraceNodeCheckpoints(sessionId: string, nodeId: string): Promise<TraceCheckpointDetail[]> {
       if (runtimeConfig.useMockBackend) return [];
-      const raw = await handleJson<{ checkpoints: TraceCheckpointDetail[] }>(
-        await apiFetch(`${API_BASE}/sessions/${sessionId}/trace/nodes/${encodeURIComponent(nodeId)}/checkpoints`, { headers: authHeaders() }),
-      );
+      const raw = await handleJson<{ checkpoints: TraceCheckpointDetail[] }>(await apiFetch(
+        `${API_BASE}/sessions/${sessionId}/trace/nodes/${encodeURIComponent(nodeId)}/checkpoints`, { headers: authHeaders() },
+      ));
       return raw.checkpoints ?? [];
     },
 
     async getTraceCausalRollbackPreview(sessionId: string, nodeId: string): Promise<TraceCausalRollbackPreview> {
-      return handleJson<TraceCausalRollbackPreview>(
-        await apiFetch(`${API_BASE}/sessions/${sessionId}/trace/nodes/${encodeURIComponent(nodeId)}/rollback-preview`, { headers: authHeaders() }),
-      );
+      return handleJson<TraceCausalRollbackPreview>(await apiFetch(
+        `${API_BASE}/sessions/${sessionId}/trace/nodes/${encodeURIComponent(nodeId)}/rollback-preview`, { headers: authHeaders() },
+      ));
     },
 
     async rollbackTraceNode(sessionId: string, nodeId: string, stateToken: string): Promise<TraceCausalRollbackResult> {
-      return handleJson<TraceCausalRollbackResult>(
-        await apiFetch(`${API_BASE}/sessions/${sessionId}/trace/nodes/${encodeURIComponent(nodeId)}/rollback`, {
-          method: "POST",
-          headers: authHeaders(),
-          body: JSON.stringify({ stateToken }),
-        }),
-      );
+      return handleJson<TraceCausalRollbackResult>(await apiFetch(
+        `${API_BASE}/sessions/${sessionId}/trace/nodes/${encodeURIComponent(nodeId)}/rollback`,
+        { method: "POST", headers: { ...authHeaders(), "Content-Type": "application/json" }, body: JSON.stringify({ stateToken }) },
+      ));
     },
 
     async getTraceCheckpointDiff(sessionId: string, checkpointId: string, path: string): Promise<string> {
       if (runtimeConfig.useMockBackend) return "";
-      const query = new URLSearchParams({ path });
-      const raw = await handleJson<{ diff: string }>(
-        await apiFetch(`${API_BASE}/sessions/${sessionId}/trace/checkpoints/${encodeURIComponent(checkpointId)}/diff?${query}`, { headers: authHeaders() }),
-      );
+      const raw = await handleJson<{ diff: string }>(await apiFetch(
+        `${API_BASE}/sessions/${sessionId}/trace/checkpoints/${encodeURIComponent(checkpointId)}/diff?${new URLSearchParams({ path })}`,
+        { headers: authHeaders() },
+      ));
       return raw.diff;
     },
 
     async getTraceRestorePreview(sessionId: string, checkpointId: string): Promise<TraceRestorePreview> {
-      return handleJson<TraceRestorePreview>(
-        await apiFetch(`${API_BASE}/sessions/${sessionId}/trace/checkpoints/${encodeURIComponent(checkpointId)}/restore-preview`, { headers: authHeaders() }),
-      );
+      return handleJson<TraceRestorePreview>(await apiFetch(
+        `${API_BASE}/sessions/${sessionId}/trace/checkpoints/${encodeURIComponent(checkpointId)}/restore-preview`, { headers: authHeaders() },
+      ));
     },
 
     async restoreTraceCheckpoint(sessionId: string, checkpointId: string, stateToken: string): Promise<TraceRestoreResult> {
-      return handleJson<TraceRestoreResult>(
-        await apiFetch(`${API_BASE}/sessions/${sessionId}/trace/checkpoints/${encodeURIComponent(checkpointId)}/restore`, {
-          method: "POST",
-          headers: authHeaders(),
-          body: JSON.stringify({ stateToken }),
-        }),
-      );
+      return handleJson<TraceRestoreResult>(await apiFetch(
+        `${API_BASE}/sessions/${sessionId}/trace/checkpoints/${encodeURIComponent(checkpointId)}/restore`,
+        { method: "POST", headers: { ...authHeaders(), "Content-Type": "application/json" }, body: JSON.stringify({ stateToken }) },
+      ));
     },
 
     async getEvents(sessionId: string): Promise<RawAgUiEvent[]> {
@@ -1069,16 +1053,100 @@ export const api = {
     },
   },
 
+  plugins: {
+    async marketplace(): Promise<MarketplaceApiEntry[]> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/marketplace`, { headers: authHeaders() }));
+    },
+
+    async installed(): Promise<InstalledPluginApiEntry[]> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/installed`, { headers: authHeaders() }));
+    },
+
+    async enabledPreviewers(): Promise<EnabledPreviewer[]> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/enabled-previewers`, { headers: authHeaders() }));
+    },
+
+    async sources(): Promise<MarketplaceSourceStatus[]> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/sources`, { headers: authHeaders() }));
+    },
+
+    async updates(): Promise<PluginUpdateStatus[]> {
+      if (runtimeConfig.useMockBackend) return [];
+      return handleJson(await apiFetch(`${API_BASE}/plugins/updates`, { headers: authHeaders() }));
+    },
+
+    async install(id: string, version?: string): Promise<InstalledPluginApiEntry> {
+      const result = await handleJson<InstalledPluginApiEntry>(await apiFetch(`${API_BASE}/plugins/install`, {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ id, ...(version ? { version } : {}) }),
+      }));
+      notifyPluginsChanged();
+      return result;
+    },
+
+    async setEnabled(id: string, enabled: boolean): Promise<InstalledPluginApiEntry> {
+      const result = await handleJson<InstalledPluginApiEntry>(await apiFetch(`${API_BASE}/plugins/${encodeURIComponent(id)}/enabled`, {
+        method: "PUT",
+        headers: authHeaders(),
+        body: JSON.stringify({ enabled }),
+      }));
+      notifyPluginsChanged();
+      return result;
+    },
+
+    async update(id: string): Promise<InstalledPluginApiEntry> {
+      const result = await handleJson<InstalledPluginApiEntry>(await apiFetch(`${API_BASE}/plugins/${encodeURIComponent(id)}/update`, { method: "POST", headers: authHeaders() }));
+      notifyPluginsChanged();
+      return result;
+    },
+
+    async rollback(id: string): Promise<InstalledPluginApiEntry> {
+      const result = await handleJson<InstalledPluginApiEntry>(await apiFetch(`${API_BASE}/plugins/${encodeURIComponent(id)}/rollback`, { method: "POST", headers: authHeaders() }));
+      notifyPluginsChanged();
+      return result;
+    },
+
+    async remove(id: string): Promise<void> {
+      await handleJson<void>(await apiFetch(`${API_BASE}/plugins/${encodeURIComponent(id)}`, { method: "DELETE", headers: authHeaders(false) }));
+      notifyPluginsChanged();
+    },
+
+    previewAssetUrl(pluginId: string, version: string, asset: string): string {
+      const encodedAsset = asset.split("/").map(encodeURIComponent).join("/");
+      return `${API_BASE}/plugins/${encodeURIComponent(pluginId)}/${encodeURIComponent(version)}/assets/${encodedAsset}`;
+    },
+  },
+
   // #377: preset BYOK — hosted-only endpoints. Self-hosted builds don't implement
-  // them, so `support()` returns null and the Settings UI falls back gracefully.
+  // them, so `support()` returns null (rather than throwing) and the Settings UI
+  // falls back to today's behavior. Only `save`/`clear` may throw: by then the
+  // probe has already confirmed the deployment speaks BYOK, so a failure there is
+  // a real error the user needs to see.
   mcpByok: {
+    /**
+     * `null` = this deployment has no BYOK support. That covers a 404, a 2xx that
+     * isn't JSON (the SPA index.html fallback serves unknown /api paths on some
+     * self-hosted setups), a non-array body, and a network error — none of which
+     * should surface as an error banner on an otherwise-healthy Settings dialog.
+     */
     async support(): Promise<McpByokStatus[] | null> {
-      if (runtimeConfig.useMockBackend) return mockBackend.listMcpByok();
+      if (runtimeConfig.useMockBackend) {
+        return mockBackend.listMcpByok();
+      }
       try {
         const res = await apiFetch(`${API_BASE}/mcp-servers/byok`, { headers: authHeaders() });
-        if (!res.ok || !(res.headers.get("content-type") || "").includes("application/json")) return null;
+        if (!res.ok) return null;
+        if (!(res.headers.get("content-type") || "").includes("application/json")) return null;
         const raw = (await res.json()) as unknown;
         if (!Array.isArray(raw)) return null;
+        // A row without a usable `kind` can't be matched to a preset or addressed
+        // on the PUT/DELETE path, so drop it rather than rendering a dead card.
+        // normalizeMcpByokStatus trims, so a whitespace-only kind lands here as "".
         return raw.map(normalizeMcpByokStatus).filter((row) => row.kind !== "");
       } catch {
         return null;
@@ -1086,7 +1154,9 @@ export const api = {
     },
 
     async save(kind: string, apiKey: string): Promise<void> {
-      if (runtimeConfig.useMockBackend) return mockBackend.saveMcpByok(kind, apiKey);
+      if (runtimeConfig.useMockBackend) {
+        return mockBackend.saveMcpByok(kind, apiKey);
+      }
       await handleJson<void>(
         await apiFetch(`${API_BASE}/mcp-servers/byok/${encodeURIComponent(kind)}`, {
           method: "PUT",
@@ -1097,91 +1167,15 @@ export const api = {
     },
 
     async clear(kind: string): Promise<void> {
-      if (runtimeConfig.useMockBackend) return mockBackend.clearMcpByok(kind);
+      if (runtimeConfig.useMockBackend) {
+        return mockBackend.clearMcpByok(kind);
+      }
       await handleJson<void>(
         await apiFetch(`${API_BASE}/mcp-servers/byok/${encodeURIComponent(kind)}`, {
           method: "DELETE",
           headers: authHeaders(),
         }),
       );
-    },
-  },
-
-  plugins: {
-    async marketplace(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; categories?: string[]; permissions?: string[]; engines?: { brainpilot?: string }; protocols?: Record<string, string>; environments?: string[]; dependencies?: Array<{ id: string; version: string; optional?: boolean }>; conflicts?: string[] }; publisher: string; verified: boolean; status?: "test"; compatibility: { brainpilotVersion: string; requiredRange?: string; declared: boolean; compatible: boolean; status: "compatible" | "warning" | "incompatible"; issues: Array<{ code: string; severity: "warning" | "error"; message: string }> }; latestCompatibleVersion?: string; releases?: Array<{ version: string; publishedAt: string; releaseNotes: string }>; source?: { id: string; type: "builtin" | "local" | "https" } }>> {
-      if (runtimeConfig.useMockBackend) return [];
-      return handleJson(await apiFetch(`${API_BASE}/plugins/marketplace`, { headers: authHeaders() }));
-    },
-    async installed(): Promise<Array<{ manifest: { id: string; displayName: string; description: string; version: string; kind: string; engines?: { brainpilot?: string }; contributes?: { knowledgeBases?: Array<{ id: string; title: string }>; literatureProviders?: Array<{ id: string; title: string }> } }; publisher: string; verified: boolean; enabled: boolean; activeVersion: string; previousVersion?: string; updatedAt?: string; compatibility: { brainpilotVersion: string; requiredRange?: string; declared: boolean; compatible: boolean; status: "compatible" | "warning" | "incompatible"; issues: Array<{ code: string; severity: "warning" | "error"; message: string }> } }>> {
-      if (runtimeConfig.useMockBackend) return [];
-      return handleJson(await apiFetch(`${API_BASE}/plugins/installed`, { headers: authHeaders() }));
-    },
-    async enabledPreviewers(): Promise<Array<{ pluginId: string; pluginVersion: string; displayName: string; previewer: PreviewerContribution }>> {
-      if (runtimeConfig.useMockBackend) return [];
-      return handleJson(await apiFetch(`${API_BASE}/plugins/enabled-previewers`, { headers: authHeaders() }));
-    },
-    async enabledApps(): Promise<Array<{ type: "knowledge-base" | "ui-panel" | "literature-provider" | "workflow"; pluginId: string; pluginVersion: string; displayName: string; contribution: { id: string; title: string; entry: string } }>> {
-      if (runtimeConfig.useMockBackend) return [];
-      return handleJson(await apiFetch(`${API_BASE}/plugins/enabled-apps`, { headers: authHeaders() }));
-    },
-    async fileContextEnabled(): Promise<boolean> {
-      if (runtimeConfig.useMockBackend) return false;
-      const value = await handleJson<{ enabled: boolean }>(await apiFetch(`${API_BASE}/plugins/file-context-enabled`, { headers: authHeaders() }));
-      return value.enabled === true;
-    },
-    async sources(): Promise<Array<{ id: string; type: "builtin" | "local" | "https"; enabled: boolean; status: "ready" | "error"; pluginCount: number; url?: string; error?: string }>> {
-      if (runtimeConfig.useMockBackend) return [];
-      return handleJson(await apiFetch(`${API_BASE}/plugins/sources`, { headers: authHeaders() }));
-    },
-    async services(): Promise<Array<{ pluginId: string; contributionId: string; kind: "knowledge" | "literature"; baseUrl: string; enabled: boolean; status: "disconnected" | "connected" | "error"; subscription?: "unsubscribed" | "subscribed" | "connected" | "enabled"; capabilities?: Record<string, unknown>; error?: string }>> {
-      if (runtimeConfig.useMockBackend) return [];
-      return handleJson(await apiFetch(`${API_BASE}/plugins/services`, { headers: authHeaders() }));
-    },
-    async configureService(pluginId: string, contributionId: string, baseUrl: string): Promise<unknown> {
-      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}`, { method: "PUT", headers: authHeaders(), body: JSON.stringify({ baseUrl }) }));
-    },
-    async subscribeService(pluginId: string, contributionId: string, subscribed: boolean): Promise<unknown> {
-      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/subscribe`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ subscribed }) }));
-    },
-    async connectService(pluginId: string, contributionId: string): Promise<unknown> {
-      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/connect`, { method: "POST", headers: authHeaders() }));
-    },
-    async setServiceEnabled(pluginId: string, contributionId: string, enabled: boolean): Promise<unknown> {
-      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/enabled`, { method: "PUT", headers: authHeaders(), body: JSON.stringify({ enabled }) }));
-    },
-    async queryKnowledgeService(pluginId: string, contributionId: string, query: string): Promise<unknown> {
-      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/query`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ query }) }));
-    },
-    async searchLiteratureService(pluginId: string, contributionId: string, query: string): Promise<unknown> {
-      return handleJson(await apiFetch(`${API_BASE}/plugins/services/${encodeURIComponent(pluginId)}/${encodeURIComponent(contributionId)}/search`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ query }) }));
-    },
-    async updates(): Promise<Array<{ pluginId: string; currentVersion: string; latestVersion: string; updateAvailable: boolean; previousVersion?: string; releaseNotes?: string; publishedAt?: string }>> {
-      if (runtimeConfig.useMockBackend) return [];
-      return handleJson(await apiFetch(`${API_BASE}/plugins/updates`, { headers: authHeaders() }));
-    },
-    previewAssetUrl(pluginId: string, version: string, asset: string): string {
-      return `${API_BASE}/plugins/${encodeURIComponent(pluginId)}/${encodeURIComponent(version)}/assets/${asset.split("/").map(encodeURIComponent).join("/")}`;
-    },
-    previewUiUrl(pluginId: string, version: string): string {
-      return `${API_BASE}/plugins/${encodeURIComponent(pluginId)}/${encodeURIComponent(version)}/ui`;
-    },
-    async install(id: string): Promise<unknown> {
-      return handleJson(await apiFetch(`${API_BASE}/plugins/install`, { method: "POST", headers: authHeaders(), body: JSON.stringify({ id }) }));
-    },
-    async setEnabled(id: string, enabled: boolean): Promise<unknown> {
-      const result = await handleJson(await apiFetch(`${API_BASE}/plugins/${encodeURIComponent(id)}/enabled`, { method: "PUT", headers: authHeaders(), body: JSON.stringify({ enabled }) }));
-      window.dispatchEvent(new CustomEvent("brainpilot:plugins-changed"));
-      return result;
-    },
-    async update(id: string): Promise<unknown> {
-      const result = await handleJson(await apiFetch(`${API_BASE}/plugins/${encodeURIComponent(id)}/update`, { method: "POST", headers: authHeaders() }));
-      window.dispatchEvent(new CustomEvent("brainpilot:plugins-changed"));
-      return result;
-    },
-    async rollback(id: string): Promise<unknown> {
-      const result = await handleJson(await apiFetch(`${API_BASE}/plugins/${encodeURIComponent(id)}/rollback`, { method: "POST", headers: authHeaders() }));
-      window.dispatchEvent(new CustomEvent("brainpilot:plugins-changed"));
-      return result;
     },
   },
 

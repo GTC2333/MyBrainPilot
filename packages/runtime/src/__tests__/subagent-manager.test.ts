@@ -3,7 +3,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { EventBus } from "../event-bus.js";
-import { GraphOfTrace } from "../trace.js";
 import { SubagentManager } from "../subagent-manager.js";
 import type { IAgentSession, PiAgentEvent, SystemTool } from "../types.js";
 
@@ -27,7 +26,6 @@ async function fixture(opts: { submit?: boolean; gate?: () => Promise<void>; tim
     workspaceDir: workspace,
     persistentDir: data,
     bus: new EventBus(),
-    trace: new GraphOfTrace("s1"),
     createChildSession: async ({ childId, cwd, historyPath, submitTool }) => {
       const listeners = new Set<(event: PiAgentEvent) => void>();
       const session: IAgentSession = {
@@ -242,3 +240,4 @@ describe("SubagentManager", () => {
     expect(results.map((result) => result.status)).toEqual(["succeeded", "cancelled"]);
   });
 });
+

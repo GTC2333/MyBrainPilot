@@ -206,3 +206,4 @@ export async function allowedSubagentProfiles(dataRoot: string, parentAgent: str
   const settled = await Promise.allSettled([...names].sort().map((name) => loadSubagentProfile(dataRoot, name)));
   return settled.flatMap((item) => item.status === "fulfilled" && item.value?.allowedParents.includes(parentAgent) ? [item.value] : []);
 }
+

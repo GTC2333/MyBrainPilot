@@ -290,8 +290,7 @@ export type CustomEvent = z.infer<typeof CustomEventSchema>;
  * - `session_heartbeat` — liveness timestamp.
  * - `trace_node` — transitional V1 Graph-of-Trace node projection; `value` is
  *   `{ op: "created" | "updated", node: TraceNode }`.
- * - `trace_delta` — derived TraceGraphV2 API-view revision update. Clients accept
- *   both during the V1→V2 rollout.
+ * - `trace_delta` — derived TraceGraphV2 API-view revision update.
  * - `task_state` — flat task-ledger snapshot or one created/completed/cancelled edge.
  * - `compaction` — Pi SDK auto/manual context compaction lifecycle. `value` is
  *   `CompactionStartValue | CompactionEndValue`. Emitted verbatim from the
@@ -304,10 +303,7 @@ export const CUSTOM_EVENT = {
   SESSION_TITLE: "session_title",
   SESSION_HEARTBEAT: "session_heartbeat",
   TRACE_NODE: "trace_node",
-  /** Typed TraceGraphV2 API view; emitted alongside TRACE_NODE for now. */
   TRACE_DELTA: "trace_delta",
-  /** Ephemeral Principal GoT-view injection metrics (revision/token estimate). */
-  GOT_VIEW: "got_view",
   TASK_STATE: "task_state",
   COMPACTION: "compaction",
   /** Auditable, content-free domain tool / skill usage edge. */

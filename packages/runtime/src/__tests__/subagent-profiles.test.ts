@@ -76,3 +76,4 @@ describe("subagent profile overrides", () => {
     await expect(loadSubagentProfile(root, "../escape")).rejects.toThrow("invalid subagent profile name");
   });
 });
+

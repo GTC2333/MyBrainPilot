@@ -30,6 +30,9 @@ describe("scaffold", () => {
 
     expect(await exists(paths.bpTemplate)).toBe(true);
     expect(await exists(paths.bpTemplateAgents)).toBe(true);
+    expect(await exists(paths.bpTemplateSubagents)).toBe(true);
+    expect(await exists(join(paths.bpTemplateSubagents, "repo-scout", "prompt.md"))).toBe(true);
+    expect(await exists(join(paths.bpTemplateSubagents, "repo-scout", "profile.json"))).toBe(true);
     expect(await exists(join(paths.bpTemplateAgents, "README.md"))).toBe(true);
     expect(await exists(paths.bpTemplateProviders)).toBe(true);
     expect(await exists(paths.bpTemplateMcpServers)).toBe(true);
@@ -75,16 +78,13 @@ describe("scaffold", () => {
     expect(md).toContain("agents/<name>/prompt.md");
   });
 
-  it("documents isolated subagent profile overrides", async () => {
-    const { paths } = await scaffold(join(dir, "brainpilot"));
-    const md = await readFile(join(paths.bpTemplate, "subagents", "README.md"), "utf8");
-    expect(md).toContain("literature-scout");
-    expect(md).toContain("profile.json");
-    for (const name of ["literature-scout", "evidence-extractor", "code-runner", "method-reviewer", "repo-scout", "api-librarian", "code-reviewer"]) {
-      const profile = JSON.parse(await readFile(join(paths.bpTemplateSubagents, name, "profile.json"), "utf8"));
-      expect(profile.version).toBe(1);
-      expect((await readFile(join(paths.bpTemplateSubagents, name, "prompt.md"), "utf8")).trim()).not.toBe("");
-    }
+  it("preserves local subagent profile edits", async () => {
+    const root = join(dir, "brainpilot");
+    const { paths } = await scaffold(root);
+    const prompt = join(paths.bpTemplateSubagents, "repo-scout", "prompt.md");
+    await writeFile(prompt, "# Local repo scout", "utf8");
+    await scaffold(root);
+    expect(await readFile(prompt, "utf8")).toBe("# Local repo scout");
   });
 
   it("ships an empty mcp_servers.json ready for user config", async () => {
@@ -107,14 +107,11 @@ describe("scaffold", () => {
     // which we now intentionally never scaffold) to prove user edits survive
     // a second `scaffold()` call.
     const target = join(root, "bp_template", "mcp_servers.json");
-    const subagentPrompt = join(root, "bp_template", "subagents", "repo-scout", "prompt.md");
     await writeFile(target, '{"mcpServers":{"USER_EDIT":{}}}', "utf8");
-    await writeFile(subagentPrompt, "# User-custom scout", "utf8");
 
     const second = await scaffold(root);
     expect(second.created).toEqual([]);
     expect(await readFile(target, "utf8")).toBe('{"mcpServers":{"USER_EDIT":{}}}');
-    expect(await readFile(subagentPrompt, "utf8")).toBe("# User-custom scout");
   });
 
   it("isScaffolded is false before scaffolding", async () => {

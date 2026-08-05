@@ -1,11 +1,6 @@
-import { previewerExtensions, type PreviewerContribution } from "@brainpilot/plugin-sdk";
+import { previewerExtensions, type EnabledPreviewer } from "@brainpilot/plugin-sdk/preview";
 
-export interface EnabledPreviewer {
-  pluginId: string;
-  pluginVersion: string;
-  displayName: string;
-  previewer: PreviewerContribution;
-}
+export type { EnabledPreviewer } from "@brainpilot/plugin-sdk/preview";
 
 /** Longest matching suffix wins, then declared priority. */
 export function matchEnabledPreviewer(fileName: string, previewers: EnabledPreviewer[]): EnabledPreviewer | null {

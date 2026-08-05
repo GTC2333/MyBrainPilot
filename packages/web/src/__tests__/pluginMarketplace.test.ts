@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { categoryForPluginKind, matchesMarketplaceQuery } from "../components/plugins/PluginMarketplace";
+import { categoryForMarketplaceEntry, categoryForPluginKind, matchesMarketplaceQuery } from "../components/plugins/PluginMarketplace";
 
 const entry = {
   manifest: {
@@ -20,6 +20,10 @@ describe("plugin marketplace catalogue model", () => {
     expect(categoryForPluginKind("literature-provider")).toBe("knowledge");
     expect(categoryForPluginKind("previewer")).toBe("plugins");
     expect(categoryForPluginKind("workflow")).toBe("plugins");
+    expect(categoryForMarketplaceEntry({
+      ...entry,
+      manifest: { ...entry.manifest, kind: undefined, categories: ["skills"], contributes: { skills: [{ id: "method", title: "Method", entry: "SKILL.md" }] } },
+    })).toBe("skills");
   });
 
   it("searches names, descriptions, ids, kinds, and publishers case-insensitively", () => {

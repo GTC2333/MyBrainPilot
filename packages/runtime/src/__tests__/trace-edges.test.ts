@@ -3,15 +3,13 @@
  *
  * After the legacy-parity rewrite, `record_trace` does NOT mutate the graph
  * directly. It dispatches a `[Trace Event]` envelope into the trace agent's
- * durable internal event queue; the trace agent (a real Pi AgentSession) is the editor that calls
+ * internal event queue; the trace agent (a real Pi AgentSession) is the editor that calls
  * `create_trace_node` / `update_trace_node`. These tests
  * pin down the host-side plumbing — independent of the Pi-native reminder hooks
  * which only load under the real factory (verified separately per design §7/T2):
  *   - the principal calling `record_trace` causes a trace agent to be spawned
  *     and a trace event to reach its durable queue;
- *   - consecutive records remain independent unless Trace explicitly proposes
- *     a causal parent;
- *   - source records are host-bound, so Trace cannot forge their provenance;
+ *   - chronology alone does not create causal lineage;
  *   - every trace mutation is pushed to the SSE stream as CUSTOM:trace_node.
  */
 import { describe, it, expect } from "vitest";
@@ -85,9 +83,7 @@ async function waitFor(pred: () => boolean, timeoutMs = 2000): Promise<void> {
 }
 
 describe("Graph of Trace structural plumbing", () => {
-  it("keeps consecutive records as sibling branches under the session root unless Trace declares lineage", async () => {
-    // Chronology is not lineage. This prevents an unrelated later record from
-    // being removed merely because an earlier branch is causally rolled back.
+  it("keeps consecutive records as sibling branches under Session Start", async () => {
     let principalTurn = 0;
     let traceTurn = 0;
     const factory = scriptedFactory({
@@ -107,7 +103,12 @@ describe("Graph of Trace structural plumbing", () => {
           traceTurn += 1;
           return {
             tool: "create_trace_node",
-            args: { title: `decision ${traceTurn}`, type: "trace", confidence: "medium", confidence_reason: "Source record is available." },
+            args: {
+              title: `decision ${traceTurn}`,
+              type: "trace",
+              confidence: "medium",
+              confidence_reason: "The source record is available.",
+            },
           };
         },
       },
@@ -147,7 +148,15 @@ describe("Graph of Trace structural plumbing", () => {
       trace: {
         onPrompt: (text) =>
           text.includes("[Trace Event]")
-            ? { tool: "create_trace_node", args: { title: "a decision", type: "trace", confidence: "medium", confidence_reason: "Source record is available." } }
+            ? {
+                tool: "create_trace_node",
+                args: {
+                  title: "a decision",
+                  type: "trace",
+                  confidence: "medium",
+                  confidence_reason: "The source record is available.",
+                },
+              }
             : undefined,
       },
     });

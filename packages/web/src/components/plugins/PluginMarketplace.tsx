@@ -3,7 +3,6 @@ import {
   BookOpen,
   CheckCircle2,
   Database,
-  ExternalLink,
   LayoutDashboard,
   Loader2,
   Package,
@@ -21,7 +20,6 @@ import { api } from "../../utils/api";
 export type MarketplaceCategory = "skills" | "knowledge" | "plugins";
 type MarketplaceEntry = Awaited<ReturnType<typeof api.plugins.marketplace>>[number];
 type InstalledEntry = Awaited<ReturnType<typeof api.plugins.installed>>[number];
-type EnabledApp = Awaited<ReturnType<typeof api.plugins.enabledApps>>[number];
 type PluginUpdate = Awaited<ReturnType<typeof api.plugins.updates>>[number];
 
 const CATEGORIES: MarketplaceCategory[] = ["skills", "knowledge", "plugins"];
@@ -32,11 +30,18 @@ export function categoryForPluginKind(kind: string): MarketplaceCategory {
   return "plugins";
 }
 
+export function categoryForMarketplaceEntry(entry: MarketplaceEntry): MarketplaceCategory {
+  const contributions = entry.manifest.contributes;
+  if (contributions?.skills?.length || entry.manifest.categories?.includes("skills")) return "skills";
+  if (contributions?.knowledgeBases?.length || contributions?.literatureProviders?.length || entry.manifest.categories?.includes("knowledge")) return "knowledge";
+  return categoryForPluginKind(entry.manifest.kind ?? "plugin");
+}
+
 export function matchesMarketplaceQuery(entry: MarketplaceEntry, query: string): boolean {
   const normalized = query.trim().toLocaleLowerCase();
   if (!normalized) return true;
-  return [entry.manifest.displayName, entry.manifest.description, entry.manifest.id, entry.publisher, entry.manifest.kind]
-    .some((value) => value.toLocaleLowerCase().includes(normalized));
+  return [entry.manifest.displayName, entry.manifest.description, entry.manifest.id, entry.publisher, entry.manifest.kind, ...(entry.manifest.categories ?? [])]
+    .some((value) => value?.toLocaleLowerCase().includes(normalized));
 }
 
 function kindIcon(kind: string): LucideIcon {
@@ -57,31 +62,26 @@ export function PluginMarketplace() {
   const t = useT();
   const [marketplace, setMarketplace] = useState<MarketplaceEntry[]>([]);
   const [installed, setInstalled] = useState<InstalledEntry[]>([]);
-  const [enabledApps, setEnabledApps] = useState<EnabledApp[]>([]);
   const [updates, setUpdates] = useState<PluginUpdate[]>([]);
   const [category, setCategory] = useState<MarketplaceCategory>("plugins");
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [busyPluginId, setBusyPluginId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [openApp, setOpenApp] = useState<EnabledApp | null>(null);
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [nextMarketplace, nextInstalled, nextApps, nextUpdates] = await Promise.all([
+      const [nextMarketplace, nextInstalled, nextUpdates] = await Promise.all([
         api.plugins.marketplace(),
         api.plugins.installed(),
-        api.plugins.enabledApps(),
         api.plugins.updates(),
       ]);
       setMarketplace(nextMarketplace);
       setInstalled(nextInstalled);
-      setEnabledApps(nextApps);
       setUpdates(nextUpdates);
-      setOpenApp((current) => current && nextApps.find((app) => app.pluginId === current.pluginId && app.contribution.id === current.contribution.id) || null);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -97,14 +97,12 @@ export function PluginMarketplace() {
   }, [load]);
 
   const installedById = useMemo(() => new Map(installed.map((entry) => [entry.manifest.id, entry])), [installed]);
-  const appsById = useMemo(() => new Map(enabledApps.map((entry) => [entry.pluginId, entry])), [enabledApps]);
   const updatesById = useMemo(() => new Map(updates.map((entry) => [entry.pluginId, entry])), [updates]);
-  const counts = useMemo(() => Object.fromEntries(CATEGORIES.map((item) => [item, marketplace.filter((entry) => categoryForPluginKind(entry.manifest.kind) === item).length])) as Record<MarketplaceCategory, number>, [marketplace]);
-  const visible = useMemo(() => marketplace.filter((entry) => categoryForPluginKind(entry.manifest.kind) === category && matchesMarketplaceQuery(entry, query)), [category, marketplace, query]);
+  const counts = useMemo(() => Object.fromEntries(CATEGORIES.map((item) => [item, marketplace.filter((entry) => categoryForMarketplaceEntry(entry) === item).length])) as Record<MarketplaceCategory, number>, [marketplace]);
+  const visible = useMemo(() => marketplace.filter((entry) => categoryForMarketplaceEntry(entry) === category && matchesMarketplaceQuery(entry, query)), [category, marketplace, query]);
   const enabledCount = installed.filter((entry) => entry.enabled).length;
   const selectedEntry = marketplace.find((entry) => entry.manifest.id === selectedPluginId) ?? null;
   const selectedInstalled = selectedEntry ? installedById.get(selectedEntry.manifest.id) : undefined;
-  const selectedApp = selectedEntry ? appsById.get(selectedEntry.manifest.id) : undefined;
   const selectedUpdate = selectedEntry ? updatesById.get(selectedEntry.manifest.id) : undefined;
   const selectedCompatibility = selectedInstalled?.compatibility ?? selectedEntry?.compatibility;
 
@@ -169,6 +167,21 @@ export function PluginMarketplace() {
     }
   };
 
+  const uninstall = async (id: string) => {
+    if (!window.confirm(t("marketplace.uninstallConfirm"))) return;
+    setBusyPluginId(id);
+    setError(null);
+    try {
+      await api.plugins.remove(id);
+      setSelectedPluginId(null);
+      await load();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusyPluginId(null);
+    }
+  };
+
   return (
     <main className="plugin-market" aria-labelledby="plugin-market-title">
       <header className="plugin-market__hero">
@@ -210,9 +223,9 @@ export function PluginMarketplace() {
 
         <div className="plugin-market__grid">
           {visible.map((entry) => {
-            const Icon = kindIcon(entry.manifest.kind);
+            const kind = entry.manifest.kind ?? "plugin";
+            const Icon = kindIcon(kind);
             const installedEntry = installedById.get(entry.manifest.id);
-            const app = appsById.get(entry.manifest.id);
             const pluginUpdate = updatesById.get(entry.manifest.id);
             const compatibility = installedEntry?.compatibility ?? entry.compatibility;
             const incompatible = !compatibility.compatible;
@@ -227,7 +240,7 @@ export function PluginMarketplace() {
                   <div className={`plugin-card__icon plugin-card__icon--${category}`}><Icon size={22} /></div>
                   <div className="plugin-card__identity">
                     <div><h2>{entry.manifest.displayName}</h2>{entry.verified ? <ShieldCheck aria-label={t("marketplace.verified")} className="plugin-card__verified" size={16} /> : null}{entry.status === "test" ? <span className="plugin-card__test">{t("marketplace.testPlugin")}</span> : null}</div>
-                    <span>{t(kindLabelKey(entry.manifest.kind))}</span>
+                    <span>{t(kindLabelKey(kind))}</span>
                   </div>
                 </div>
                 <p className="plugin-card__description">{entry.manifest.description}</p>
@@ -238,7 +251,7 @@ export function PluginMarketplace() {
                   </span> : null}
                 </div>
                 <div className="plugin-card__actions">
-                  {pluginUpdate?.updateAvailable ? <button className="plugin-card__button" disabled={busy} onClick={() => void update(entry.manifest.id)} type="button">{busy ? <Loader2 className="is-spinning" size={14} /> : null}{t("marketplace.update")}</button> : app ? <button className="plugin-card__button plugin-card__button--ghost" onClick={() => setOpenApp(app)} type="button"><ExternalLink size={14} />{t("marketplace.open")}</button> : null}
+                  {pluginUpdate?.updateAvailable ? <button className="plugin-card__button" disabled={busy} onClick={() => void update(entry.manifest.id)} type="button">{busy ? <Loader2 className="is-spinning" size={14} /> : null}{t("marketplace.update")}</button> : null}
                   {installedEntry ? (
                     <button className={`plugin-card__button ${pluginUpdate?.updateAvailable ? "plugin-card__button--ghost" : ""}`} disabled={busy || (incompatible && !installedEntry.enabled)} onClick={() => void toggle(entry.manifest.id, !installedEntry.enabled)} type="button">
                       {busy ? <Loader2 className="is-spinning" size={14} /> : null}{t(installedEntry.enabled ? "marketplace.disable" : "marketplace.enable")}
@@ -256,14 +269,15 @@ export function PluginMarketplace() {
       </section>
 
       {selectedEntry ? (() => {
-        const Icon = kindIcon(selectedEntry.manifest.kind);
+        const kind = selectedEntry.manifest.kind ?? "plugin";
+        const Icon = kindIcon(kind);
         const busy = busyPluginId === selectedEntry.manifest.id;
         return (
           <div className="plugin-detail-layer" onMouseDown={(event) => { if (event.currentTarget === event.target) setSelectedPluginId(null); }}>
             <section aria-labelledby="plugin-detail-title" aria-modal="true" className="plugin-detail" role="dialog">
               <header className="plugin-detail__header">
                 <div className={`plugin-card__icon plugin-card__icon--${category}`}><Icon size={24} /></div>
-                <div><span>{t(kindLabelKey(selectedEntry.manifest.kind))}</span><h2 id="plugin-detail-title">{selectedEntry.manifest.displayName}</h2></div>
+                <div><span>{t(kindLabelKey(kind))}</span><h2 id="plugin-detail-title">{selectedEntry.manifest.displayName}</h2></div>
                 <div className="plugin-detail__badges">{selectedEntry.status === "test" ? <span className="plugin-detail__test">{t("marketplace.testPlugin")}</span> : null}{selectedEntry.verified ? <span className="plugin-detail__verified"><ShieldCheck size={15} />{t("marketplace.verified")}</span> : null}</div>
                 <button className="plugin-detail__close" onClick={() => setSelectedPluginId(null)} title={t("marketplace.close")} type="button"><X size={17} /><span className="sr-only">{t("marketplace.close")}</span></button>
               </header>
@@ -274,7 +288,7 @@ export function PluginMarketplace() {
                   <div><dt>{t("marketplace.details.publisher")}</dt><dd>{selectedEntry.publisher}</dd></div>
                   <div><dt>{t("marketplace.details.currentVersion")}</dt><dd>{selectedInstalled?.activeVersion ?? t("marketplace.details.notInstalled")}</dd></div>
                   <div><dt>{t("marketplace.details.latestVersion")}</dt><dd>{selectedEntry.manifest.version}</dd></div>
-                  <div><dt>{t("marketplace.details.type")}</dt><dd>{t(kindLabelKey(selectedEntry.manifest.kind))}</dd></div>
+                  <div><dt>{t("marketplace.details.type")}</dt><dd>{t(kindLabelKey(kind))}</dd></div>
                   <div><dt>{t("marketplace.details.status")}</dt><dd>{t(selectedCompatibility?.compatible === false ? "marketplace.incompatible" : selectedInstalled ? selectedInstalled.enabled ? "marketplace.enabled" : "marketplace.disabled" : "marketplace.details.notInstalled")}</dd></div>
                   <div><dt>{t("marketplace.details.compatibility")}</dt><dd>{selectedCompatibility?.requiredRange ?? t("marketplace.compatibilityUndeclared")}</dd></div>
                   <div><dt>{t("marketplace.currentBrainPilot")}</dt><dd>{selectedCompatibility?.brainpilotVersion ?? "-"} · {t(selectedCompatibility?.compatible === false ? "marketplace.incompatible" : "marketplace.compatible")}</dd></div>
@@ -289,7 +303,7 @@ export function PluginMarketplace() {
                 {selectedEntry.releases?.length ? <section><h3>{t("marketplace.details.releaseHistory")}</h3><div className="plugin-detail__releases">{selectedEntry.releases.map((release) => <article key={release.version}><div><strong>v{release.version}</strong><time dateTime={release.publishedAt}>{release.publishedAt ? new Date(release.publishedAt).toLocaleDateString() : ""}</time></div><p>{release.releaseNotes}</p></article>)}</div></section> : null}
               </div>
               <footer className="plugin-detail__actions">
-                {selectedApp ? <button className="plugin-card__button plugin-card__button--ghost" onClick={() => { setSelectedPluginId(null); setOpenApp(selectedApp); }} type="button"><ExternalLink size={14} />{t("marketplace.open")}</button> : null}
+                {selectedInstalled ? <button className="plugin-card__button plugin-card__button--danger" disabled={busy} onClick={() => void uninstall(selectedEntry.manifest.id)} type="button">{t("marketplace.uninstall")}</button> : null}
                 {selectedUpdate?.previousVersion ? <button className="plugin-card__button plugin-card__button--ghost" disabled={busy} onClick={() => void rollback(selectedEntry.manifest.id)} type="button">{t("marketplace.rollback")} · v{selectedUpdate.previousVersion}</button> : null}
                 {selectedInstalled ? <button className="plugin-card__button plugin-card__button--ghost" disabled={busy || (selectedCompatibility?.compatible === false && !selectedInstalled.enabled)} onClick={() => void toggle(selectedEntry.manifest.id, !selectedInstalled.enabled)} type="button">{t(selectedInstalled.enabled ? "marketplace.disable" : "marketplace.enable")}</button> : null}
                 {selectedUpdate?.updateAvailable ? <button className="plugin-card__button" disabled={busy} onClick={() => void update(selectedEntry.manifest.id)} type="button">{busy ? <Loader2 className="is-spinning" size={14} /> : null}{t("marketplace.update")} · v{selectedUpdate.latestVersion}</button> : !selectedInstalled ? <button className="plugin-card__button" disabled={busy || !selectedEntry.latestCompatibleVersion} onClick={() => void install(selectedEntry.manifest.id)} type="button">{busy ? <Loader2 className="is-spinning" size={14} /> : null}{t("marketplace.install")}</button> : null}
@@ -299,12 +313,6 @@ export function PluginMarketplace() {
         );
       })() : null}
 
-      {openApp ? (
-        <section className="plugin-market__app" aria-label={t("marketplace.appTitle", { title: openApp.contribution.title })}>
-          <header><div><span>{openApp.displayName}</span><strong>{openApp.contribution.title}</strong></div><button onClick={() => setOpenApp(null)} title={t("marketplace.close")} type="button"><X size={16} /><span>{t("marketplace.close")}</span></button></header>
-          <iframe sandbox="allow-scripts" src={api.plugins.previewAssetUrl(openApp.pluginId, openApp.pluginVersion, openApp.contribution.entry)} title={openApp.contribution.title} />
-        </section>
-      ) : null}
     </main>
   );
 }

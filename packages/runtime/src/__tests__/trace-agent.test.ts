@@ -227,7 +227,7 @@ describe("Trace Agent — record_trace dispatches to a spawned trace agent", () 
     expect(state!.runState.active).toBe(false);
   });
 
-  it("dispatches one independent asynchronous Auditor review after Trace mutation", async () => {
+  it("dispatches an independent Auditor review after a Trace mutation", async () => {
     const factory = scriptedFactory({
       principal: {
         onPrompt: (_text, turn) => turn === 1
@@ -240,7 +240,7 @@ describe("Trace Agent — record_trace dispatches to a spawned trace agent", () 
           : undefined,
       },
       auditor: {
-        onPrompt: (text) => text.includes("后台 GoT 审计")
+        onPrompt: (text) => text.includes("GoT")
           ? { tool: "edit_trace_review", args: { conclusion: "approve", reason: "The bound record supports this node." } }
           : undefined,
       },
@@ -253,7 +253,7 @@ describe("Trace Agent — record_trace dispatches to a spawned trace agent", () 
     expect(m.listAgents(s.id).map((agent) => agent.name)).toContain("auditor");
   });
 
-  it("keeps an Auditor notification durable when no review conclusion is submitted", async () => {
+  it("keeps an Auditor notification durable when no conclusion is submitted", async () => {
     let auditorTurns = 0;
     const factory = scriptedFactory({
       principal: {
@@ -266,27 +266,17 @@ describe("Trace Agent — record_trace dispatches to a spawned trace agent", () 
           ? { tool: "create_trace_node", args: { title: "Unreviewed", confidence: "medium", confidence_reason: "One source record." } }
           : undefined,
       },
-      auditor: {
-        onPrompt: () => {
-          auditorTurns += 1;
-          return undefined;
-        },
-      },
+      auditor: { onPrompt: () => { auditorTurns += 1; return undefined; } },
     });
     const m = new SessionManager({ persist: false, agentFactory: factory });
     const s = await m.createSession();
-    const internal = m as unknown as {
-      sessions: Map<string, { taskLedger: TaskLedger }>;
-    };
+    const internal = m as unknown as { sessions: Map<string, { taskLedger: TaskLedger }> };
 
     await m.sendMessage(s.id, "go");
     await waitFor(() => auditorTurns === 1 && internal.sessions.get(s.id)!.taskLedger.isPaused("auditor"));
     expect(m.taskNotificationCount(s.id, "auditor")).toBe(1);
     expect(m.getTrace(s.id)?.nodes.find((node) => node.title === "Unreviewed")?.reviewConclusion).toBe("unreviewed");
 
-    // A later explicit user turn resumes the paused durable delivery. A second
-    // omission still leaves the same single notification rather than dropping
-    // it or creating duplicates.
     await m.sendMessage(s.id, "resume");
     await waitFor(() => auditorTurns === 2 && internal.sessions.get(s.id)!.taskLedger.isPaused("auditor"));
     expect(m.taskNotificationCount(s.id, "auditor")).toBe(1);
@@ -314,7 +304,7 @@ describe("Trace Agent — record_trace dispatches to a spawned trace agent", () 
             const trace = [...internal.sessions.values()][0]!.trace;
             const node = trace.getGraphV2().nodes.find((item) => item.title === "Changing")!;
             trace.updateNode(node.id, {
-              description: "The evidence changed while review was running.",
+              description: "Evidence changed during review.",
               confidence: "medium",
               confidenceReason: "Updated record.",
             }, { type: "agent", name: "trace" });
@@ -346,7 +336,7 @@ describe("Trace Agent — record_trace dispatches to a spawned trace agent", () 
       const target = entry1.trace.listPendingAuditTargets([node.id])[0]!;
       await entry1.taskLedger.enqueueSystem(
         "auditor",
-        `[后台 GoT 审计] review ${node.id}\nTrace-Audit-Target: ${JSON.stringify(target)}`,
+        `[Background GoT audit] review ${node.id}\nTrace-Audit-Target: ${JSON.stringify(target)}`,
       );
       await m1.emergencySaveAll();
 
@@ -359,7 +349,6 @@ describe("Trace Agent — record_trace dispatches to a spawned trace agent", () 
         }),
       });
       await m2.restoreFromDisk();
-
       const internal2 = m2 as unknown as {
         sessions: Map<string, { trace: GraphOfTrace; taskLedger: TaskLedger; traceAuditQueued: Set<string> }>;
         enqueuePendingTraceAudits(entry: unknown): Promise<void>;

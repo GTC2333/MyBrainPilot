@@ -34,7 +34,6 @@ export function TraceChangeHistory({ sessionId, nodeId }: { sessionId?: string; 
     </details>
   );
 }
-
 function confidenceChange(before: unknown, after: unknown): string | undefined {
   const previous = before && typeof before === "object" ? (before as Record<string, unknown>).confidence : undefined;
   const next = after && typeof after === "object" ? (after as Record<string, unknown>).confidence : undefined;
